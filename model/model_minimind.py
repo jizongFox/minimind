@@ -6,12 +6,7 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
-    # Transformers 4.57 scans even type-only imports in exported model files.
-    # It treats imports inside try blocks as optional dependencies.
-    try:
-        from jaxtyping import Bool, Float, Int32, Int64, Num
-    except ImportError:
-        raise
+    from jaxtyping import Bool, Float, Int32, Int64, Num
     from torch import Tensor
     from transformers.cache_utils import Cache
     from transformers.generation.streamers import BaseStreamer
