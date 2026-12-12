@@ -13,7 +13,8 @@ from model.model_lora import apply_lora, merge_lora
 
 warnings.filterwarnings('ignore', category=UserWarning)
 
-def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=torch.float16):
+def convert_torch2transformers_minimind(torch_path: str, transformers_path: str, dtype: torch.dtype = torch.float16) -> None:
+    """Export a native MiniMind checkpoint and tokenizer using the module's lm_config."""
     MiniMindConfig.register_for_auto_class()
     MiniMindForCausalLM.register_for_auto_class("AutoModelForCausalLM")
     lm_model = MiniMindForCausalLM(lm_config)
@@ -37,7 +38,12 @@ def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=tor
 
 
 # QwenForCausalLM/LlamaForCausalLM结构兼容生态
-def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float16):
+def convert_torch2transformers(torch_path: str, transformers_path: str, dtype: torch.dtype = torch.float16) -> None:
+    """Load native weights strictly into Qwen3 or Qwen3MoE and export the model.
+
+    Use the module's lm_config for architecture, and pack expert weights when
+    running Transformers 5 or later. Save a tokenizer with the converted weights.
+    """
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     state_dict = torch.load(torch_path, map_location=device)
     common_config = {
@@ -96,13 +102,15 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
     print(f"模型已保存为 Transformers 格式: {transformers_path}")
 
 
-def convert_transformers2torch(transformers_path, torch_path):
+def convert_transformers2torch(transformers_path: str, torch_path: str) -> None:
+    """Write a Transformers checkpoint's state dict as CPU float16 weights."""
     model = AutoModelForCausalLM.from_pretrained(transformers_path, trust_remote_code=True)
     torch.save({k: v.cpu().half() for k, v in model.state_dict().items()}, torch_path)
     print(f"模型已保存为 PyTorch 格式: {torch_path}")
 
 
-def convert_merge_base_lora(base_torch_path, lora_path, merged_torch_path, lora_rank=16):
+def convert_merge_base_lora(base_torch_path: str, lora_path: str, merged_torch_path: str, lora_rank: int = 16) -> None:
+    """Merge an adapter of the given rank into the base checkpoint and save the result."""
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     lm_model = MiniMindForCausalLM(lm_config).to(device)
     state_dict = torch.load(base_torch_path, map_location=device)
@@ -112,13 +120,15 @@ def convert_merge_base_lora(base_torch_path, lora_path, merged_torch_path, lora_
     print(f"LoRA 已合并并保存为基模结构 PyTorch 格式: {merged_torch_path}")
 
 
-def convert_jinja_to_json(jinja_path):
+def convert_jinja_to_json(jinja_path: str) -> None:
+    """Print a JSON-escaped chat_template entry from a Jinja template file."""
     with open(jinja_path, 'r') as f: template = f.read()
     escaped = json.dumps(template)
     print(f'"chat_template": {escaped}')
 
 
-def convert_json_to_jinja(json_file_path, output_path):
+def convert_json_to_jinja(json_file_path: str, output_path: str) -> None:
+    """Extract the required chat_template key and write it as raw Jinja text."""
     with open(json_file_path, 'r') as f: config = json.load(f)
     template = config['chat_template']
     with open(output_path, 'w') as f: f.write(template)

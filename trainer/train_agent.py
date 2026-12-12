@@ -25,6 +25,18 @@ from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import AgentRLDataset
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, safe_math_eval, rep_penalty, resolve_dtype
 from trainer.rollout_engine import create_rollout_engine, compute_per_token_logps
+from typing import TYPE_CHECKING, Any, Hashable, Iterable, TypeVar
+
+if TYPE_CHECKING:
+    from jaxtyping import Float
+    from torch import Tensor
+    from transformers import PreTrainedTokenizerBase
+    from trainer.rollout_engine import RolloutEngine
+    from trainer.trainer_utils import MetricsLogger
+
+    GroundTruth = TypeVar("GroundTruth", bound=Hashable)
+    Message = dict[str, Any]
+    Tools = list[dict[str, Any]] | None
 
 warnings.filterwarnings('ignore')
 
@@ -48,6 +60,7 @@ TRANSLATE_DATA = {("你好世界", "english"): "Hello World", ("Good morning", "
 UNIT_DATA = {"km_miles": 0.621371, "miles_km": 1.60934, "kg_pounds": 2.20462, "pounds_kg": 0.453592, "meters_feet": 3.28084, "feet_meters": 0.3048, "celsius_fahrenheit": 1.8, "fahrenheit_celsius": 0.5556}
 
 # ======== 模拟执行 ========
+# 回调接收参数字典并返回模拟结果字典。天气回调接收（温度、天气）二元组。
 MOCK_RESULTS = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
     "unit_converter": lambda args: {"result": round(float(args.get("value", 0)) * UNIT_DATA.get(f"{args.get('from_unit', '').lower()}_{args.get('to_unit', '').lower()}", 1), 4)},
@@ -58,6 +71,7 @@ MOCK_RESULTS = {
 }
 
 # ======== 参数校验 ========
+# 回调接收参数字典，返回供真值判断的值。单位换算可能返回目标单位字符串。
 CHECK_ARGS = {
     "calculate_math": lambda a: bool(a.get("expression")),
     "unit_converter": lambda a: a.get("value") is not None and a.get("from_unit") and a.get("to_unit"),
@@ -68,7 +82,8 @@ CHECK_ARGS = {
 }
 
 # ======== 工具调用解析与执行 ========
-def parse_tool_calls(text):
+def parse_tool_calls(text: str) -> list[dict[str, Any]]:
+    """Extract tagged JSON objects, coercing names to strings and arguments to dictionaries."""
     calls = []
     for m in re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL):
         try: call = json.loads(m.strip())
@@ -82,7 +97,8 @@ def parse_tool_calls(text):
         calls.append(call)
     return calls
 
-def execute_tool(name, args, valid_names=None):
+def execute_tool(name: str, args: dict[str, Any], valid_names: set[str] | None = None) -> dict[str, Any]:
+    """Run an allowed local mock tool and return its result or an error mapping."""
     fn = MOCK_RESULTS.get(name)
     if not fn: return {"error": f"未知工具: {name}"}
     if valid_names is not None and name not in valid_names: return {"error": f"当前样本未提供工具: {name}"}
@@ -93,7 +109,19 @@ def execute_tool(name, args, valid_names=None):
         return {"error": f"工具执行失败: {str(e)[:80]}"}
 
 # ======== 多轮 Rollout ========
-def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda"):
+def rollout_single(
+    rollout_engine: 'RolloutEngine', tokenizer: 'PreTrainedTokenizerBase', messages: 'list[Message]',
+    tools: 'Tools', max_turns: int = 3, max_new_tokens: int = 256, thinking_ratio: float = 0.5,
+    device: str | torch.device = "cuda",
+) -> tuple[str, str, list[int], list[int], list[int], list[float], list[str], bool]:
+    """Sample up to max_turns, appending assistant/tool messages in place.
+
+    Draw thinking mode once and cap each turn at max_new_tokens. Return the
+    final answer and context, prompt IDs, response IDs, aligned response mask
+    and old log-probs, raw turn texts, and whether the last turn ended in a call.
+    Observations have zero mask and log-prob. Raise RuntimeError when token
+    and log-prob lengths disagree or the template loses the assistant boundary.
+    """
     valid_names = {t['function']['name'] for t in tools} if tools else set()
     all_outputs = []
     prompt_ids = None
@@ -157,7 +185,16 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
     prompt_ids = prompt_ids or []
     return final_output, final_context, prompt_ids, response_ids, response_mask, response_old_logps, list(all_outputs), unfinished
 
-def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_gen, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda"):
+def rollout_batch(
+    rollout_engine: 'RolloutEngine', tokenizer: 'PreTrainedTokenizerBase', messages_batch: 'list[list[Message]]',
+    tools_batch: 'list[Tools]', num_gen: int, max_turns: int = 3, max_new_tokens: int = 256,
+    thinking_ratio: float = 0.5, device: str | torch.device = "cuda",
+) -> tuple[list[str], list[str], list[list[int]], list[list[int]], list[list[int]], list[list[float]], list[list[str]], list[bool]]:
+    """Collect rollout_single fields into eight prompt-major lists.
+
+    Each matched prompt/tool entry has num_gen rollouts using shallow message
+    copies. Token and turn sequences remain ragged until the trainer packs them.
+    """
     all_completions = []
     all_contexts = []
     all_prompt_ids = []
@@ -181,12 +218,24 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
     return all_completions, all_contexts, all_prompt_ids, all_response_ids, all_response_masks, all_response_old_logps, all_turn_outputs, all_unfinished
 
 # ======== Reward 计算 ========
-def validate_gt_in_text(text, gt_list):
+def validate_gt_in_text(text: object, gt_list: 'Iterable[GroundTruth]') -> 'set[GroundTruth]':
+    """Find ground-truth values by numeric tolerance of 1e-6 or case-insensitive substring."""
     text, text_num = str(text), str(text).replace(',', '')
     nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
     return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
 
-def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None):
+def calculate_rewards(
+    prompts: list[str], completions: list[str], gt_batch: list[list[Hashable]], tools_batch: 'list[Tools]',
+    num_gen: int, reward_model: LMForRewardModel | None = None, device: str | torch.device = "cuda",
+    turn_outputs_batch: list[list[str]] | None = None, unfinished_batch: list[bool] | None = None,
+) -> 'Float[Tensor, "rows"]':
+    """Return one clipped reward per completion on device as (rows,).
+
+    Prompts, ground truth and tools are grouped in blocks of num_gen completions.
+    Optional turn texts and unfinished flags are per completion. Tool use is
+    scored against provided schemas and ground truth. Other responses get
+    format and repetition terms plus the optional model score.
+    """
     rewards = torch.zeros(len(completions), device=device)
     for idx, response in enumerate(completions):
         reward, answer = 0.0, response
@@ -237,7 +286,19 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
     return rewards
 
 # ================================ 工具与 Reward = End ================================
-def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model=None, start_step=0, wandb=None, use_sglang=False):
+def rl_train_epoch(
+    epoch: int, loader: 'Iterable[dict[str, Any]]', iters: int, rollout_engine: 'RolloutEngine',
+    ref_model: torch.nn.Module, reward_model: LMForRewardModel | None = None, start_step: int = 0,
+    wandb: 'MetricsLogger | None' = None, use_sglang: bool = False,
+) -> None:
+    """Train on ragged messages, tools and gt batches with multi-turn rollouts.
+
+    Pack tokens with observation/padding masks and normalize rewards within
+    each prompt. Average the policy loss over generated tokens of nonempty
+    rows and add the router loss. Save checkpoints and refresh the rollout
+    engine periodically. epoch is zero-based and start_step counts consumed
+    batches out of iters. use_sglang is accepted for compatibility.
+    """
     for step, batch in enumerate(loader, start=start_step + 1):
         messages_batch = batch['messages']
         tools_batch = batch['tools']
@@ -445,7 +506,9 @@ if __name__ == "__main__":
     train_ds = AgentRLDataset(args.data_path, tokenizer, max_length=lm_config.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
-    def collate_fn(batch): return {'messages': [b['messages'] for b in batch], 'tools': [b['tools'] for b in batch], 'gt': [b['gt'] for b in batch]}
+    def collate_fn(batch: list[dict[str, Any]]) -> dict[str, list[Any]]:
+        """Stack the outer batch axis while preserving each sample's ragged fields."""
+        return {'messages': [b['messages'] for b in batch], 'tools': [b['tools'] for b in batch], 'gt': [b['gt'] for b in batch]}
     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler, collate_fn=collate_fn)
     iters = len(loader_for_count)
     total_optimizer_steps = math.ceil(iters / args.accumulation_steps) * args.epochs

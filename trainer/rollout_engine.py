@@ -14,14 +14,31 @@ import torch.distributed as dist
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, TYPE_CHECKING
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel
 from transformers import AutoTokenizer
 
+if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+    from jaxtyping import Bool, Float, Int64, Num
+    from transformers import PreTrainedTokenizerBase
+
+    PromptIds = Int64[Tensor, "batch prompt_seq"]
+    PromptMask = Bool[Tensor, "batch prompt_seq"] | Num[Tensor, "batch prompt_seq"]
+
 
 # ===== 计算每个 token 的 logprob =====
-def compute_per_token_logps(model, input_ids: Tensor, n_keep: int, attention_mask: Optional[Tensor] = None) -> Tensor:
+def compute_per_token_logps(
+    model: torch.nn.Module, input_ids: 'Int64[Tensor, "batch seq"]', n_keep: int,
+    attention_mask: 'Bool[Tensor, "batch seq"] | Num[Tensor, "batch seq"] | None' = None,
+) -> 'Float[Tensor, "batch kept"]':
+    """Score the final n_keep IDs using logits one position before each target.
+
+    IDs and the optional attention mask are (batch, seq). For positive n_keep,
+    seq must include a preceding token so the result is (batch, n_keep).
+    Nonpositive n_keep returns an empty (batch, 0) float32 tensor.
+    """
     if n_keep <= 0:
         return input_ids.new_empty((input_ids.size(0), 0), dtype=torch.float32)
     unwrapped = model.module if isinstance(model, DistributedDataParallel) else model
@@ -39,6 +56,12 @@ def compute_per_token_logps(model, input_ids: Tensor, n_keep: int, attention_mas
 # ===== Rollout 结果 =====
 @dataclass
 class RolloutResult:
+    """Rows are grouped by prompt, with num_generations rows per prompt.
+
+    output_ids is (rows, full_seq), completion_ids, per_token_logps, and
+    completion_mask are (rows, completion_seq), and prompt_lens is (rows,).
+    Full rows have different padding conventions in the two backends.
+    """
     output_ids: Tensor
     completion_ids: Tensor
     per_token_logps: Tensor
@@ -52,23 +75,34 @@ class RolloutEngine(ABC):
     tokenizer = None
     
     @abstractmethod
-    def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+    def rollout(self, prompt_ids: 'PromptIds', attention_mask: 'PromptMask', num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+        """Sample multiple completions per prompt from IDs and mask (batch, prompt_seq).
+
+        The result uses the row, full-sequence and completion axes in RolloutResult.
+        """
         pass
     
     @abstractmethod
-    def update_policy(self, model: torch.nn.Module):
+    def update_policy(self, model: torch.nn.Module) -> bool | None:
+        """Replace or synchronize the sampling policy with model."""
         pass
 
 
 # ===== PyTorch 原生推理引擎 =====
 class TorchRolloutEngine(RolloutEngine):
-    def __init__(self, policy_model: torch.nn.Module, tokenizer, device: str = "cuda", autocast_ctx=None):
+    def __init__(self, policy_model: torch.nn.Module, tokenizer: 'PreTrainedTokenizerBase', device: str = "cuda", autocast_ctx: 'AbstractContextManager | None' = None) -> None:
+        """Store the local policy, tokenizer, nominal device, and optional autocast context."""
         self.policy_model = policy_model
         self.tokenizer = tokenizer
         self.device = device
         self.autocast_ctx = autocast_ctx
     
-    def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+    def rollout(self, prompt_ids: 'PromptIds', attention_mask: 'PromptMask', num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+        """Sample from (batch, prompt_seq) IDs and mask, preserving prompt padding.
+
+        The result has rows=batch*num_generations, full_seq=prompt_seq+completion_seq,
+        and marks all (rows, completion_seq) positions visible, including repeated EOS.
+        """
         model = self.policy_model.module if isinstance(self.policy_model, DistributedDataParallel) else self.policy_model
         ctx = self.autocast_ctx if self.autocast_ctx else nullcontext()
         with torch.no_grad(), ctx:
@@ -91,20 +125,29 @@ class TorchRolloutEngine(RolloutEngine):
                              prompt_ids.new_full((output_ids.size(0),), prompt_len),
                              attention_mask.new_ones(output_ids.size(0), completion_ids.size(1)))
     
-    def update_policy(self, model: torch.nn.Module):
+    def update_policy(self, model: torch.nn.Module) -> None:
+        """Replace the local policy reference without copying weights."""
         self.policy_model = model
 
 
 # ===== SGLang HTTP API 推理引擎 =====
 class SGLangRolloutEngine(RolloutEngine):
-    def __init__(self, base_url: str, model_path: str, shared_ckpt_path: str = "./sglang_ckpt", timeout: int = 120):
+    def __init__(self, base_url: str, model_path: str, shared_ckpt_path: str = "./sglang_ckpt", timeout: int = 120) -> None:
+        """Configure the server, load its tokenizer, and record the timeout in seconds."""
         self.base_url = base_url.rstrip('/')
         self.shared_ckpt_path = shared_ckpt_path
         self.timeout = timeout
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         self.http = requests
     
-    def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+    def rollout(self, prompt_ids: 'PromptIds', attention_mask: 'PromptMask', num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+        """Strip masked positions from (batch, prompt_seq) inputs and sample via HTTP.
+
+        Restore results on the prompt device. Output rows are right padded to
+        max valid prompt length plus max completion length. Completion IDs,
+        log-probs, and mask are (batch*num_generations, completion_seq), with
+        completion_seq at least one. Missing leading log-probs are zero-filled.
+        """
         # 去除左侧 padding tokens，只保留有效 token
         input_ids_list = []
         for ids, mask in zip(prompt_ids, attention_mask):
@@ -159,7 +202,8 @@ class SGLangRolloutEngine(RolloutEngine):
         max_comp_len = max(1, max(len(ids) for ids in all_completion_ids))
         max_out_len = max(len(ids) for ids in all_input_ids) + max_comp_len
         
-        def pad_to_tensor(seqs, max_len, pad_val=0):
+        def pad_to_tensor(seqs: list[list[int]] | list[list[float]], max_len: int, pad_val: int | float = 0) -> 'Num[Tensor, "rows padded_seq"]':
+            """Right-pad ragged rows to (len(seqs), max_len) on the prompt device."""
             return torch.tensor([s + [pad_val] * (max_len - len(s)) for s in seqs], device=device)
         
         pad_id = self.tokenizer.pad_token_id
@@ -172,7 +216,11 @@ class SGLangRolloutEngine(RolloutEngine):
             completion_mask=torch.tensor([[1] * len(ids) + [0] * (max_comp_len - len(ids)) for ids in all_completion_ids], device=device),
         )
     
-    def update_policy(self, model: torch.nn.Module):
+    def update_policy(self, model: torch.nn.Module) -> bool:
+        """Export CPU half weights on rank zero and reload them on the server.
+
+        Synchronize distributed ranks and raise RuntimeError on reload failure.
+        """
         ok = True
         if not dist.is_initialized() or dist.get_rank() == 0:
             try:
@@ -194,10 +242,12 @@ class SGLangRolloutEngine(RolloutEngine):
         return ok
     
     def flush_cache(self) -> bool:
+        """Request cache invalidation and report whether the server returned 200."""
         resp = self.http.post(f"{self.base_url}/flush_cache", timeout=30)
         return resp.status_code == 200
     
     def health(self) -> bool:
+        """Return whether the health endpoint responds with 200 within five seconds."""
         try:
             resp = self.http.get(f"{self.base_url}/health", timeout=5)
             return resp.status_code == 200
@@ -208,14 +258,20 @@ class SGLangRolloutEngine(RolloutEngine):
 # ===== 工厂函数 =====
 def create_rollout_engine(
     engine_type: str = "torch",
-    policy_model: torch.nn.Module = None,
-    tokenizer = None,
+    policy_model: torch.nn.Module | None = None,
+    tokenizer: 'PreTrainedTokenizerBase | None' = None,
     device: str = "cuda",
-    autocast_ctx = None,
-    sglang_base_url: str = None,
-    sglang_model_path: str = None,
-    sglang_shared_path: str = None,
+    autocast_ctx: 'AbstractContextManager | None' = None,
+    sglang_base_url: str | None = None,
+    sglang_model_path: str | None = None,
+    sglang_shared_path: str | None = None,
 ) -> RolloutEngine:
+    """Select the local or HTTP backend using its corresponding arguments.
+
+    Local rollouts require a policy and tokenizer. SGLang needs a server URL
+    and model path, plus a shared checkpoint path to synchronize weights.
+    Unknown engine types raise ValueError.
+    """
     if engine_type == "torch":
         return TorchRolloutEngine(policy_model, tokenizer, device, autocast_ctx)
     elif engine_type == "sglang":

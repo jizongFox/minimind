@@ -13,6 +13,12 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from openai import OpenAI
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval
+from typing import TYPE_CHECKING, Any, Iterable, Sequence
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletionMessageToolCall
+    from transformers import PreTrainedModel, PreTrainedTokenizerBase
+
 warnings.filterwarnings('ignore')
 
 TOOLS = [
@@ -26,6 +32,7 @@ TOOLS = [
     {"type": "function", "function": {"name": "translate_text", "description": "将文本翻译成目标语言", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "要翻译的文本"}, "target_language": {"type": "string", "description": "目标语言，如english、chinese、japanese、french"}}, "required": ["text", "target_language"]}}},
 ]
 
+# Every callback consumes a tool argument dictionary and returns a mock result dictionary.
 MOCK_RESULTS = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
     "get_current_time": lambda args: {"datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "timezone": args.get("timezone", "Asia/Shanghai")},
@@ -39,7 +46,8 @@ MOCK_RESULTS = {
 
 TOOL_MAP = {t["function"]["name"]: t for t in TOOLS}
 
-def get_tools(names):
+def get_tools(names: Iterable[str]) -> list[dict[str, Any]]:
+    """Look up tool schemas in input order, raising KeyError for unknown names."""
     return [TOOL_MAP[n] for n in names]
 
 TEST_CASES = [
@@ -54,7 +62,8 @@ TEST_CASES = [
 ]
 
 
-def init_model(args):
+def init_model(args: argparse.Namespace) -> 'tuple[PreTrainedModel, PreTrainedTokenizerBase]':
+    """Load native or Transformers weights and return an eval model and tokenizer."""
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
         model = MiniMindForCausalLM(MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe)))
@@ -68,7 +77,8 @@ def init_model(args):
     return model.eval().to(args.device), tokenizer
 
 
-def parse_tool_calls(text):
+def parse_tool_calls(text: str) -> list[Any]:
+    """Decode complete tool-call blocks as JSON, skipping malformed blocks."""
     matches = re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL)
     calls = []
     for m in matches:
@@ -79,7 +89,8 @@ def parse_tool_calls(text):
     return calls
 
 
-def parse_tool_call_from_text(content):
+def parse_tool_call_from_text(content: str) -> list[dict[str, Any]] | None:
+    """Normalize tagged calls to API-style dictionaries with serialized arguments."""
     pattern = r'<tool_call>\s*(\{.*?\})\s*</tool_call>'
     matches = re.findall(pattern, content, re.DOTALL)
     if not matches:
@@ -97,7 +108,8 @@ def parse_tool_call_from_text(content):
     return tool_calls if tool_calls else None
 
 
-def execute_tool(call, arguments=None):
+def execute_tool(call: str | dict[str, Any], arguments: str | dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run a mock tool from a call mapping or a name and optional JSON arguments."""
     name = call.get("name", "") if isinstance(call, dict) else call
     try:
         raw_args = call.get("arguments", {}) if isinstance(call, dict) else arguments
@@ -113,7 +125,11 @@ def execute_tool(call, arguments=None):
         return {"error": f"工具执行失败: {str(e)[:80]}"}
 
 
-def generate(model, tokenizer, messages, tools, args):
+def generate(
+    model: 'PreTrainedModel', tokenizer: 'PreTrainedTokenizerBase', messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]], args: argparse.Namespace,
+) -> str:
+    """Render a single tool-aware prompt, stream the answer, and return decoded continuation text."""
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
     input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=False)
     inputs = tokenizer(input_text, return_tensors="pt", truncation=True).to(args.device)
@@ -131,7 +147,15 @@ def generate(model, tokenizer, messages, tools, args):
     return response
 
 
-def chat_api(client, messages, tools, args, stream=True):
+def chat_api(
+    client: OpenAI, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+    args: argparse.Namespace, stream: bool = True,
+) -> 'tuple[str, Sequence[ChatCompletionMessageToolCall | dict[str, Any]] | None]':
+    """Print API output and assemble text and optional tool calls.
+
+    Streaming calls are assembled into dictionaries. Nonstreaming responses
+    may supply SDK call objects. Both paths can fall back to tagged text.
+    """
     response = client.chat.completions.create(
         model=args.api_model, messages=messages, tools=tools,
         stream=stream, temperature=args.temperature,
@@ -175,7 +199,15 @@ def chat_api(client, messages, tools, args, stream=True):
     return content, tool_calls
 
 
-def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
+def run_case(
+    prompt: str, tools: list[dict[str, Any]], args: argparse.Namespace,
+    model: 'PreTrainedModel | None' = None, tokenizer: 'PreTrainedTokenizerBase | None' = None,
+    client: OpenAI | None = None,
+) -> None:
+    """Print successive generations and mock results until no calls remain.
+
+    Local mode requires model and tokenizer. API mode requires client.
+    """
     messages = [{"role": "user", "content": prompt}]
     while True:
         if args.backend == 'local':
@@ -200,7 +232,8 @@ def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
             messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)} if args.backend == 'local' else {"role": "tool", "content": json.dumps(result, ensure_ascii=False), "tool_call_id": tc["id"]})
 
 
-def main():
+def main() -> None:
+    """Select an evaluation backend and run the predefined tool-call cases."""
     parser = argparse.ArgumentParser(description="MiniMind ToolCall评测")
     parser.add_argument('--backend', default='local', choices=['local', 'api'], type=str, help="推理后端（local=本地模型，api=OpenAI兼容接口）")
     parser.add_argument('--load_from', default='../model', type=str, help="模型加载路径（model=原生torch权重，其他路径=transformers格式）")

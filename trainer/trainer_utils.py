@@ -17,9 +17,29 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_minimind import MiniMindForCausalLM
+from typing import TYPE_CHECKING, Any, Iterator, Protocol
+
+if TYPE_CHECKING:
+    from model.model_minimind import MiniMindConfig
+    from transformers import PretrainedConfig, PreTrainedTokenizerBase
+
+    class IndexSource(Protocol):
+        def __iter__(self) -> Iterator[int]:
+            """Yield sample indices in training order."""
+            ...
+
+        def __len__(self) -> int:
+            """Return the number of indices before batching."""
+            ...
+
+    class MetricsLogger(Protocol):
+        def log(self, data: dict[str, float]) -> Any:
+            """Record scalar training metrics."""
+            ...
 
 # ======== 模型参数量 ========
-def get_model_params(model, config):
+def get_model_params(model: torch.nn.Module, config: 'PretrainedConfig') -> None:
+    """Log total parameters and estimate active parameters per token in millions."""
     total = sum(p.numel() for p in model.parameters()) / 1e6
     n_routed = getattr(config, 'n_routed_experts', getattr(config, 'num_experts', 0))
     n_active = getattr(config, 'num_experts_per_tok', 0)
@@ -33,18 +53,21 @@ def get_model_params(model, config):
 
 
 # ======== 主进程判断 ========
-def is_main_process():
+def is_main_process() -> bool:
+    """Return true for a standalone process or distributed rank zero."""
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
 # ======== 日志 ========
-def Logger(content):
+def Logger(content: object) -> None:
+    """Print content from the main process only."""
     if is_main_process():
         print(content)
 
 
 # ======== 混合精度类型 ========
-def resolve_dtype(dtype, device):
+def resolve_dtype(dtype: str, device: str | torch.device) -> str:
+    """Fall back from bfloat16 to float16 on CUDA without native BF16 support."""
     if dtype != "bfloat16" or not torch.cuda.is_available() or torch.device(device).type != "cuda":
         return dtype
     if torch.cuda.is_bf16_supported(including_emulation=False):
@@ -54,7 +77,12 @@ def resolve_dtype(dtype, device):
 
 
 # ======== 学习率 ========
-def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
+def get_lr(current_step: int, total_steps: int, lr: float, warmup_ratio: float = 0.0) -> float:
+    """Linearly warm up to lr, then follow a cosine from lr to 0.1 * lr.
+
+    Training passes one-based minibatch steps and total minibatches; step
+    zero is before training. A positive warmup ratio reserves at least one step.
+    """
     warmup = max(1, int(warmup_ratio * total_steps)) if warmup_ratio > 0 else 0
     # Training loops pass one-based steps; step 0 is before the first update.
     if warmup > 0 and current_step <= warmup:
@@ -64,7 +92,8 @@ def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
 
 
 # ======== 分布式初始化 ========
-def init_distributed_mode():
+def init_distributed_mode() -> int:
+    """Initialize NCCL and select LOCAL_RANK, or return zero in standalone mode."""
     if int(os.environ.get("RANK", -1)) == -1:
         return 0  # 非DDP模式
 
@@ -75,7 +104,8 @@ def init_distributed_mode():
 
 
 # ======== 随机种子 ========
-def setup_seed(seed: int):
+def setup_seed(seed: int) -> None:
+    """Seed Python, NumPy and PyTorch and select deterministic cuDNN kernels."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -86,7 +116,17 @@ def setup_seed(seed: int):
 
 
 # ======== 断点保存与续训 ========
-def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', **kwargs):
+def lm_checkpoint(
+    lm_config: 'MiniMindConfig', weight: str = 'full_sft', model: torch.nn.Module | None = None,
+    optimizer: torch.optim.Optimizer | None = None, epoch: int = 0, step: int = 0,
+    wandb: 'MetricsLogger | None' = None, save_dir: str = '../checkpoints', **kwargs: Any,
+) -> dict[str, Any] | None:
+    """Save model weights and resume state, or load resume state when model is absent.
+
+    Saving requires optimizer and adds optional keyword states to the resume
+    file. The weight-only file uses CPU float16 tensors. Loading returns a CPU
+    mapping if present and rescales its step when distributed world size changes.
+    """
     os.makedirs(save_dir, exist_ok=True)
     moe_path = '_moe' if lm_config.use_moe else ''
     ckp_path = f'{save_dir}/{weight}_{lm_config.hidden_size}{moe_path}.pth'
@@ -142,7 +182,11 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 
 
 # ======== 模型初始化 ========
-def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
+def init_model(
+    lm_config: 'MiniMindConfig', from_weight: str = 'pretrain', tokenizer_path: str = '../model',
+    save_dir: str = '../out', device: str | torch.device = 'cuda',
+) -> 'tuple[MiniMindForCausalLM, PreTrainedTokenizerBase]':
+    """Load the tokenizer and construct a model on device, optionally restoring weights."""
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     model = MiniMindForCausalLM(lm_config)
 
@@ -159,12 +203,14 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
 
 # ======== 跳过批次采样器 ========
 class SkipBatchSampler(Sampler):
-    def __init__(self, sampler, batch_size, skip_batches=0):
+    def __init__(self, sampler: 'IndexSource', batch_size: int, skip_batches: int = 0) -> None:
+        """Wrap a sized sampler and record how many initial batches to skip."""
         self.sampler = sampler
         self.batch_size = batch_size
         self.skip_batches = skip_batches
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[list[int]]:
+        """Yield index batches after the skipped prefix, including a final partial batch."""
         batch = []
         skipped = 0
         for idx in self.sampler:
@@ -179,21 +225,24 @@ class SkipBatchSampler(Sampler):
         if len(batch) > 0 and skipped >= self.skip_batches:
             yield batch
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """Count remaining batches using ceiling division, bounded below by zero."""
         total_batches = (len(self.sampler) + self.batch_size - 1) // self.batch_size
         return max(0, total_batches - self.skip_batches)
 
 
 # ======== 奖励模型 ========
 class LMForRewardModel:
-    def __init__(self, model_path, device="cuda", dtype=torch.float16):
+    def __init__(self, model_path: str, device: str | torch.device = "cuda", dtype: torch.dtype = torch.float16) -> None:
+        """Load the checkpoint's reward model and tokenizer and switch to evaluation mode."""
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         self.model = AutoModel.from_pretrained(model_path, torch_dtype=dtype, trust_remote_code=True)
         self.model = self.model.to(device).eval()
         self.device = device
 
     @torch.no_grad()
-    def get_score(self, messages, response):
+    def get_score(self, messages: list[dict[str, str]], response: str) -> float:
+        """Score a response against flattened chat history and clip the score to [-3, 3]."""
         history_text = "\n".join([f"{m['role']}: {m['content']}" for m in messages[:-1]])
         last_query = messages[-1]['content'] if messages else ""
         message_context = f"{history_text}\n以上是对话历史。我的新问题是：\n{last_query}" if history_text else last_query
@@ -206,15 +255,18 @@ class LMForRewardModel:
 
 
 # ======== 数学表达式安全求值 ========
-def safe_math_eval(expression):
+def safe_math_eval(expression: object) -> int | float | complex:
     """对模型生成的数学表达式求值：支持 + - * / // % **、math 白名单函数与 pi/e/tau 常量。"""
-    def pow_guard(base, exp):  # 幂运算统一走这里，拦截 9**9**9 / 10**99999 这类把进程算死的输入
+    def pow_guard(base: int | float | complex, exp: int | float | complex) -> int | float | complex:  # 幂运算统一走这里，拦截 9**9**9 / 10**99999 这类把进程算死的输入
+        """Apply exponentiation subject to the exponent and magnitude guards."""
         if abs(exp) > 1e4 or (abs(base) > 1 and abs(exp) * math.log10(abs(base)) > 100): raise ValueError('幂运算结果过大')
         return base ** exp
-    def resolve(node):  # 同时兼容 sqrt(4) 与 math.sqrt(4) 两种写法
+    def resolve(node: ast.AST) -> str | None:  # 同时兼容 sqrt(4) 与 math.sqrt(4) 两种写法
+        """Extract a bare name or a name qualified by math."""
         if isinstance(node, ast.Name): return node.id
         if isinstance(node, ast.Attribute) and getattr(node.value, 'id', '') == 'math': return node.attr
-    def walk(node):
+    def walk(node: ast.AST) -> int | float | complex:
+        """Recursively evaluate a supported numeric AST node."""
         if isinstance(node, ast.Constant) and type(node.value) in (int, float): return node.value
         name = resolve(node)
         if name in consts: return consts[name]
@@ -236,7 +288,8 @@ def safe_math_eval(expression):
 
 
 # ======== 重复惩罚 ========
-def rep_penalty(text, n=3, cap=0.5):
+def rep_penalty(text: str, n: int = 3, cap: float = 0.5) -> float:
+    """Return min(cap, 2 * cap * duplicate_ngram_fraction), or zero for no n-grams."""
     cjk = ("\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
            "\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f")
     toks = re.findall(rf"[{cjk}]|[^\W{cjk}]+|[^\w\s]", text.lower())

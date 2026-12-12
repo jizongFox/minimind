@@ -19,10 +19,28 @@ from model.model_minimind import MiniMindConfig
 from dataset.lm_dataset import SFTDataset
 from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype
 
+from typing import TYPE_CHECKING, Iterable, Sequence
+
+if TYPE_CHECKING:
+    from jaxtyping import Float, Int64
+    from torch import Tensor
+    from trainer.trainer_utils import MetricsLogger
+
+    Batch = Sequence[Int64[Tensor, "batch seq"]]
+
 warnings.filterwarnings('ignore')
 
+def distillation_loss(
+    student_logits: 'Float[Tensor, "items *middle vocab"]', teacher_logits: 'Float[Tensor, "items *middle vocab"]',
+    temperature: float = 1.0, reduction: str = 'batchmean',
+) -> 'Float[Tensor, "..."]':
+    """Compute T² times KL(teacher || student) after softmax at temperature T.
 
-def distillation_loss(student_logits, teacher_logits, temperature=1.0, reduction='batchmean'):
+    Inputs have matching (items, *middle, vocab) shapes. The trainer passes
+    one row per supervised token. The result is scalar except with reduction
+    'none', where it has the input shape. Empty batchmean keeps a zero-valued
+    student gradient path. Teacher probabilities are detached.
+    """
     if student_logits.size(0) == 0 and reduction == 'batchmean':
         return student_logits.sum() * 0.0
     with torch.no_grad():
@@ -38,7 +56,18 @@ def distillation_loss(student_logits, teacher_logits, temperature=1.0, reduction
     return (temperature ** 2) * kl
 
 
-def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_step=0, wandb=None, alpha=0.0, temperature=1.0):
+def train_epoch(
+    epoch: int, loader: 'Iterable[Batch]', iters: int, teacher_model: 'torch.nn.Module | None',
+    lm_config_student: MiniMindConfig, start_step: int = 0, wandb: 'MetricsLogger | None' = None,
+    alpha: float = 0.0, temperature: float = 1.0,
+) -> None:
+    """Train the student on (batch, seq) IDs and unshifted labels for one epoch.
+
+    Mix alpha times supervised CE (including router loss for MoE) with
+    (1 - alpha) times distillation KL on labeled tokens. An optional teacher
+    is frozen in eval mode, and its vocabulary prefix must match the student.
+    epoch is zero-based and start_step counts consumed batches out of iters.
+    """
     start_time = time.time()
     
     if teacher_model is not None:

@@ -19,13 +19,18 @@ from pydantic import BaseModel, Field
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from model.model_lora import apply_lora, load_lora
+from typing import TYPE_CHECKING, Any, Iterator
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 warnings.filterwarnings('ignore')
 
 app = FastAPI()
 
 
-def init_model(args):
+def init_model(args: argparse.Namespace) -> 'tuple[PreTrainedModel, PreTrainedTokenizerBase]':
+    """Load the tokenizer and configured checkpoint, optionally with LoRA, onto the server device."""
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
         moe_suffix = '_moe' if args.use_moe else ''
@@ -70,18 +75,21 @@ class ChatRequest(BaseModel):
 
 
 class CustomStreamer(TextStreamer):
-    def __init__(self, tokenizer, queue):
+    def __init__(self, tokenizer: 'PreTrainedTokenizerBase', queue: 'Queue[str | dict[str, str] | None]') -> None:
+        """Send decoded continuation text to the shared worker queue."""
         super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
         self.queue = queue
         self.tokenizer = tokenizer
 
-    def on_finalized_text(self, text: str, stream_end: bool = False):
+    def on_finalized_text(self, text: str, stream_end: bool = False) -> None:
+        """Enqueue a decoded fragment, followed by the None sentinel at stream end."""
         self.queue.put(text)
         if stream_end:
             self.queue.put(None)
 
 
-def parse_response(text):
+def parse_response(text: str) -> tuple[str, str | None, list[dict[str, Any]] | None]:
+    """Split generated text into answer, optional reasoning and parsed tool calls."""
     reasoning_content = None
     think_match = re.search(r'<think>(.*?)</think>', text, re.DOTALL)
     if think_match:
@@ -103,7 +111,16 @@ def parse_response(text):
     return text.strip(), reasoning_content, tool_calls or None
 
 
-def generate_stream_response(messages, temperature, top_p, max_tokens, tools=None, open_thinking=False):
+def generate_stream_response(
+    messages: list[dict[str, Any]], temperature: float, top_p: float, max_tokens: int,
+    tools: list[dict[str, Any]] | None = None, open_thinking: bool = False,
+) -> Iterator[str]:
+    """Run generation in a worker while parsing incremental output from its queue.
+
+    Yields:
+        JSON strings for reasoning, content or tool-call deltas, followed by
+        a finish reason on normal completion. Errors are emitted as JSON.
+    """
     try:
         new_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools or None, open_thinking=open_thinking)
         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
@@ -111,7 +128,8 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
         queue = Queue()
         streamer = CustomStreamer(tokenizer, queue)
 
-        def _generate():
+        def _generate() -> None:
+            """Generate one completion and signal worker failures through the queue."""
             try:
                 model.generate(
                     inputs.input_ids,
@@ -201,6 +219,11 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
 
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest):
+    """Serve a chat request as an SSE StreamingResponse or a JSON completion dict.
+
+    FastAPI uses the absent return hint to leave response-model inference disabled.
+    Non-streaming failures surface as HTTP 500.
+    """
     try:
         if request.stream:
             return StreamingResponse(

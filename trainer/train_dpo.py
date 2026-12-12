@@ -19,10 +19,18 @@ from model.model_minimind import MiniMindConfig
 from dataset.lm_dataset import DPODataset
 from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype
 
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from jaxtyping import Bool, Float, Int64, Num
+    from torch import Tensor
+    from trainer.trainer_utils import MetricsLogger
+
 warnings.filterwarnings('ignore')
 
 
-def logits_to_log_probs(logits, labels):
+def logits_to_log_probs(logits: 'Float[Tensor, "batch seq vocab"]', labels: 'Int64[Tensor, "batch seq"]') -> 'Float[Tensor, "batch seq"]':
+    """Gather the log-softmax at each (batch, seq) label from (batch, seq, vocab) logits."""
     # logits shape: (batch_size, seq_len, vocab_size)
     # labels shape: (batch_size, seq_len)
     # log_probs shape: (batch_size, seq_len)
@@ -31,7 +39,16 @@ def logits_to_log_probs(logits, labels):
     return log_probs_per_token
 
 
-def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
+def dpo_loss(
+    ref_log_probs: 'Float[Tensor, "rows seq"]', policy_log_probs: 'Float[Tensor, "rows seq"]',
+    mask: 'Bool[Tensor, "rows seq"] | Num[Tensor, "rows seq"]', beta: float,
+) -> 'Float[Tensor, ""]':
+    """Return scalar mean negative log-sigmoid of beta times the preference margin.
+
+    Each input is (rows, seq), with matched chosen rows followed by rejected
+    rows. The mask selects terms in the sequence sum. The margin is the
+    policy's chosen-minus-rejected sum minus the reference's corresponding sum.
+    """
     # ref_log_probs 和 policy_log_probs 都是 shape: (batch_size, seq_len)
     ref_log_probs = (ref_log_probs * mask).sum(dim=1)
     policy_log_probs = (policy_log_probs * mask).sum(dim=1)
@@ -50,7 +67,17 @@ def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
     return loss.mean()
 
 
-def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=None, beta=0.1):
+def train_epoch(
+    epoch: int, loader: 'Iterable[dict[str, Int64[Tensor, "batch seq"]]]', iters: int,
+    ref_model: torch.nn.Module, lm_config: MiniMindConfig, start_step: int = 0,
+    wandb: 'MetricsLogger | None' = None, beta: float = 0.1,
+) -> None:
+    """Update the policy using paired x, y and mask fields of shape (batch, seq).
+
+    The frozen reference supplies log-probs without gradients. Optimize
+    beta-scaled preference loss plus router loss and checkpoint module state.
+    epoch is zero-based and start_step counts consumed batches out of iters.
+    """
     start_time = time.time()
 
     for step, batch in enumerate(loader, start=start_step + 1):

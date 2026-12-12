@@ -4,9 +4,17 @@ import json
 import os
 import random
 from datasets import load_dataset, Features, Sequence, Value
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from jaxtyping import Int64
+    from torch import Tensor
+    from transformers import PreTrainedTokenizerBase
+
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-def pre_processing_chat(conversations, add_system_ratio=0.2):
+def pre_processing_chat(conversations: list[dict[str, Any]], add_system_ratio: float = 0.2) -> list[dict[str, Any]]:
+    """Optionally prepend a random system message to a nonempty chat without tools."""
     # tool use 数据完整保留不做处理
     if any(conv.get('tools') for conv in conversations): return conversations
 
@@ -28,7 +36,8 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
             return [{'role': 'system', 'content': random.choice(SYSTEM_PROMPTS)}] + conversations
     return conversations
 
-def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_think=None):
+def post_processing_chat(prompt_content: str, empty_think_ratio: float = 0.2, remove_empty_think: bool | None = None) -> str:
+    """Remove exact empty think blocks by override or retain them with the given probability."""
     # 以80%概率移除空思考标签
     if '<think>\n\n</think>\n\n' in prompt_content:
         if remove_empty_think is None:
@@ -38,16 +47,19 @@ def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_thi
     return prompt_content
 
 class PretrainDataset(Dataset):
-    def __init__(self, data_path, tokenizer, max_length=512):
+    def __init__(self, data_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 512) -> None:
+        """Load JSON text rows and reserve two positions for BOS and EOS."""
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.samples = load_dataset('json', data_files=data_path, split='train')
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """Return the number of text rows."""
         return len(self.samples)
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> 'tuple[Int64[Tensor, "seq"], Int64[Tensor, "seq"]]':
+        """Return CPU IDs and unshifted labels, both (max_length,), with pad IDs masked to -100 in labels."""
         sample = self.samples[index]
         tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 2, truncation=True).input_ids
         tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
@@ -59,7 +71,8 @@ class PretrainDataset(Dataset):
 
 
 class SFTDataset(Dataset):
-    def __init__(self, jsonl_path, tokenizer, max_length=1024):
+    def __init__(self, jsonl_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 1024) -> None:
+        """Load chat rows and tokenize the assistant start and end delimiters."""
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -68,10 +81,12 @@ class SFTDataset(Dataset):
         self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
         self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """Return the number of supervised chats."""
         return len(self.samples)
 
-    def create_chat_prompt(self, conversations):
+    def create_chat_prompt(self, conversations: list[dict[str, Any]]) -> str:
+        """Render a full chat after decoding JSON tool schemas and calls in message copies."""
         messages = []
         tools = None
         for message in conversations:
@@ -88,7 +103,12 @@ class SFTDataset(Dataset):
             tools=tools
         )
 
-    def generate_labels(self, input_ids):
+    def generate_labels(self, input_ids: list[int]) -> list[int]:
+        """Copy assistant-span IDs, including the end delimiter, into same-length labels.
+
+        Other positions are -100. The dataset supplies max_length IDs. An
+        unterminated assistant span can supervise through the end of the row.
+        """
         labels = [-100] * len(input_ids)
         i = 0
         while i < len(input_ids):
@@ -106,7 +126,8 @@ class SFTDataset(Dataset):
                 i += 1
         return labels
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> 'tuple[Int64[Tensor, "seq"], Int64[Tensor, "seq"]]':
+        """Render, truncate, and pad a chat into CPU IDs and unshifted labels (max_length,)."""
         sample = self.samples[index]
         conversations = pre_processing_chat(sample['conversations'])
         prompt = self.create_chat_prompt(conversations)
@@ -123,7 +144,8 @@ class SFTDataset(Dataset):
 
 
 class DPODataset(Dataset):
-    def __init__(self, file_path, tokenizer, max_length=4096):
+    def __init__(self, file_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 4096) -> None:
+        """Load chosen/rejected chat pairs and cache assistant delimiter IDs."""
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -132,10 +154,16 @@ class DPODataset(Dataset):
         self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
         self.samples = load_dataset('json', data_files=file_path, split='train')
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """Return the number of preference pairs."""
         return len(self.samples)
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> 'dict[str, Int64[Tensor, "shifted_seq"]]':
+        """Return x, y and mask keys for chosen and rejected, each (max_length - 1,) on CPU.
+
+        Both chats share the empty-think decision. Targets and their 0/1
+        supervision masks are shifted one position ahead of the input IDs.
+        """
         sample = self.samples[index]
         chosen = sample['chosen']  # 是一个 list，里面包含若干 {role, content}
         rejected = sample['rejected']  # 同上
@@ -177,7 +205,8 @@ class DPODataset(Dataset):
             'mask_rejected': mask_rejected
         }
 
-    def generate_loss_mask(self, input_ids):
+    def generate_loss_mask(self, input_ids: list[int]) -> list[int]:
+        """Mark assistant spans and end delimiters in a same-length 0/1 list."""
         loss_mask = [0] * len(input_ids)
         i = 0
         while i < len(input_ids):
@@ -197,7 +226,8 @@ class DPODataset(Dataset):
 
 
 class RLAIFDataset(Dataset):
-    def __init__(self, jsonl_path, tokenizer, max_length=1024, thinking_ratio=0.5):
+    def __init__(self, jsonl_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 1024, thinking_ratio: float = 0.5) -> None:
+        """Load RL chats and store the probability of opening a thinking block."""
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -206,10 +236,12 @@ class RLAIFDataset(Dataset):
         self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant', add_special_tokens=False).input_ids
         self.eos_id = tokenizer(f'{tokenizer.eos_token}', add_special_tokens=False).input_ids
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """Return the number of RL chats."""
         return len(self.samples)
 
-    def create_chat_prompt(self, conversations):
+    def create_chat_prompt(self, conversations: list[dict[str, Any]]) -> str:
+        """Drop the final message and render the history with a generation prefix."""
         conversations = pre_processing_chat(conversations)
         use_thinking = random.random() < self.thinking_ratio
         return self.tokenizer.apply_chat_template(
@@ -218,7 +250,8 @@ class RLAIFDataset(Dataset):
             open_thinking=use_thinking,
             add_generation_prompt=True
         )
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> dict[str, str]:
+        """Return prompt text and an empty answer placeholder for the rollout trainer."""
         sample = self.samples[index]
         prompt = self.create_chat_prompt(sample['conversations'])
 
@@ -228,7 +261,8 @@ class RLAIFDataset(Dataset):
         }
 
 class AgentRLDataset(Dataset):
-    def __init__(self, jsonl_path, tokenizer, max_length=1024):
+    def __init__(self, jsonl_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 1024) -> None:
+        """Load agent JSONL rows into memory and retain tokenizer and length settings."""
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -237,10 +271,12 @@ class AgentRLDataset(Dataset):
             for line in f:
                 self.samples.append(json.loads(line.strip()))
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """Return the number of agent examples."""
         return len(self.samples)
 
-    def parse_conversations(self, conversations):
+    def parse_conversations(self, conversations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        """Copy history, omit the final message, and extract optional system tool schemas."""
         messages = []
         tools = None
         for message in conversations:
@@ -250,7 +286,8 @@ class AgentRLDataset(Dataset):
             messages.append(message)
         return messages[:-1], tools
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        """Return ragged messages, optional tools, and the source ground truth under gt."""
         sample = self.samples[index]
         messages, tools = self.parse_conversations(sample['conversations'])
         return {'messages': messages, 'tools': tools, 'gt': sample['gt']}

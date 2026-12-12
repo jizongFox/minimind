@@ -19,10 +19,28 @@ from dataset.lm_dataset import SFTDataset
 from model.model_lora import save_lora, apply_lora
 from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype
 
+from typing import TYPE_CHECKING, Iterable, Sequence
+
+if TYPE_CHECKING:
+    from jaxtyping import Int64
+    from torch import Tensor
+    from trainer.trainer_utils import MetricsLogger
+
+    Batch = Sequence[Int64[Tensor, "batch seq"]]
+
 warnings.filterwarnings('ignore')
 
 
-def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
+def train_epoch(
+    epoch: int, loader: 'Iterable[Batch]', iters: int, lora_params: Sequence[nn.Parameter],
+    start_step: int = 0, wandb: 'MetricsLogger | None' = None,
+) -> None:
+    """Fine-tune on (batch, seq) IDs and unshifted assistant-masked labels.
+
+    epoch is zero-based and start_step counts consumed batches out of iters.
+    Each optimizer update traverses lora_params again for gradient clipping.
+    Adapter shapes vary by projection. Save adapter and resume checkpoints.
+    """
     start_time = time.time()
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)

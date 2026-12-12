@@ -22,18 +22,35 @@ from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import RLAIFDataset
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, rep_penalty, resolve_dtype
 from trainer.rollout_engine import create_rollout_engine
+from typing import TYPE_CHECKING, Any, Iterable
+
+if TYPE_CHECKING:
+    from jaxtyping import Float
+    from torch import Tensor
+    from model.model_minimind import Mask, TokenIds
+    from trainer.rollout_engine import RolloutEngine
+    from trainer.trainer_utils import MetricsLogger
 
 warnings.filterwarnings('ignore')
 
 
 # 自定义的Critic模型，继承自MiniMindLM
 class CriticModel(MiniMindForCausalLM):
-    def __init__(self, params):
+    def __init__(self, params: MiniMindConfig) -> None:
+        """Build a MiniMind decoder with a scalar value head per position."""
         super().__init__(params)
         # lm_head 不参与 forward，仅靠 tie_word_embeddings 与 embed_tokens 共享权重，解绑后 DDP 会报未使用参数
         self.value_head = nn.Linear(params.hidden_size, 1)
 
-    def forward(self, input_ids=None, attention_mask=None, **kwargs):
+    def forward(
+        self, input_ids: 'TokenIds | None' = None,
+        attention_mask: 'Mask | None' = None, **kwargs: Any,
+    ) -> 'Float[Tensor, "batch seq"]':
+        """Estimate values (batch, seq) for input IDs of the same shape.
+
+        The decoder needs IDs despite the default and accepts an optional
+        (batch, total_seq) mask. Apply decoder RMSNorm again before the head.
+        """
         # 使用基础模型获取隐藏状态
         outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
         hidden_states = self.model.norm(outputs[0])
@@ -42,7 +59,11 @@ class CriticModel(MiniMindForCausalLM):
         return values
 
 
-def calculate_rewards(prompts, responses, reward_model):
+def calculate_rewards(prompts: list[str], responses: list[str], reward_model: LMForRewardModel) -> 'Float[Tensor, "batch"]':
+    """Return one reward per prompt/response pair on args.device as (batch,).
+
+    Combine the reward model score with length, thinking format and repetition terms.
+    """
     rewards = torch.zeros(len(responses), device=args.device)
 
     with torch.no_grad():
@@ -69,7 +90,20 @@ def calculate_rewards(prompts, responses, reward_model):
     return rewards
 
 
-def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_scheduler, critic_scheduler, reward_model, start_step=0, wandb=None):
+def ppo_train_epoch(
+    epoch: int, loader: 'Iterable[dict[str, list[str]]]', iters: int, rollout_engine: 'RolloutEngine',
+    ref_model: torch.nn.Module, actor_scheduler: CosineAnnealingLR, critic_scheduler: CosineAnnealingLR,
+    reward_model: LMForRewardModel, start_step: int = 0, wandb: 'MetricsLogger | None' = None,
+) -> None:
+    """Sample one response per prompt and update actor and critic with clipped losses.
+
+    epoch is zero-based and start_step counts consumed batches out of iters.
+    The external score is assigned to the final valid generated token. GAE
+    runs backward with delta = r + gamma * V_next - V and accumulates
+    delta + gamma * lam * next_advantage. Normalize over valid response
+    positions before computing policy loss. Step both schedulers and save
+    model and optimizer state at the configured intervals.
+    """
     actor_model.train()
     critic_model.train()
     grad_accum_step = 0

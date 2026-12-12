@@ -24,11 +24,23 @@ from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import RLAIFDataset
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, rep_penalty, resolve_dtype
 from trainer.rollout_engine import create_rollout_engine
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from jaxtyping import Float
+    from torch import Tensor
+    from trainer.rollout_engine import RolloutEngine
+    from trainer.trainer_utils import MetricsLogger
 
 warnings.filterwarnings('ignore')
 
 
-def calculate_rewards(prompts, responses, reward_model):
+def calculate_rewards(prompts: list[str], responses: list[str], reward_model: LMForRewardModel) -> 'Float[Tensor, "rows"]':
+    """Return (rows,) rewards on args.device in prompt-major generation order.
+
+    Each prompt owns args.num_generations responses. Combine the reward model
+    score with response length, thinking format and repetition terms.
+    """
     rewards = torch.zeros(len(responses), device=args.device)
 
     with torch.no_grad():
@@ -62,7 +74,19 @@ def calculate_rewards(prompts, responses, reward_model):
     return rewards
 
 
-def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model, start_step=0, wandb=None, use_sglang=False):
+def grpo_train_epoch(
+    epoch: int, loader: 'Iterable[dict[str, list[str]]]', iters: int, rollout_engine: 'RolloutEngine',
+    ref_model: torch.nn.Module, reward_model: LMForRewardModel, start_step: int = 0,
+    wandb: 'MetricsLogger | None' = None, use_sglang: bool = False,
+) -> None:
+    """Sample prompt groups and update the policy against a frozen reference.
+
+    Center rewards within each prompt and divide by population std + 1e-4.
+    The token KL term is exp(d) - d - 1 for d = reference minus policy log-prob.
+    Average losses over valid completion tokens per row, then over rows.
+    epoch is zero-based and start_step counts consumed batches out of iters.
+    The engine owns backend dispatch. use_sglang is accepted for compatibility.
+    """
     for step, batch in enumerate(loader, start=start_step + 1):
         prompts = batch['prompt']  # list[str], length B
         prompt_inputs = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False,

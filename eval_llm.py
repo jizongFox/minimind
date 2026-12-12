@@ -8,9 +8,18 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from model.model_lora import *
 from trainer.trainer_utils import setup_seed, get_model_params
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedModel, PreTrainedTokenizerBase
+
 warnings.filterwarnings('ignore')
 
-def init_model(args):
+def init_model(args: argparse.Namespace) -> 'tuple[PreTrainedModel, PreTrainedTokenizerBase]':
+    """Load a native or Transformers checkpoint and place the eval model on args.device.
+
+    Native weights may include an optional LoRA adapter. CUDA uses float16.
+    """
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
         model = MiniMindForCausalLM(MiniMindConfig(
@@ -31,7 +40,8 @@ def init_model(args):
     if torch.device(args.device).type == 'cuda': model = model.half()
     return model.eval().to(args.device), tokenizer
 
-def main():
+def main() -> None:
+    """Stream replies to built-in or interactive prompts, optionally retaining chat history."""
     parser = argparse.ArgumentParser(description="MiniMind模型推理与对话")
     parser.add_argument('--load_from', default='model', type=str, help="模型加载路径（model=原生torch权重，其他路径=transformers格式）")
     parser.add_argument('--save_dir', default='out', type=str, help="模型权重目录")
@@ -67,6 +77,7 @@ def main():
     input_mode = int(input('[0] 自动测试\n[1] 手动输入\n'))
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
     
+    # The zero-argument callback yields one input line. An empty line ends iteration.
     prompt_iter = prompts if input_mode == 0 else iter(lambda: input('💬: '), '')
     for prompt in prompt_iter:
         setup_seed(random.randint(0, 31415926))

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from threading import Thread
+from typing import TYPE_CHECKING, Any
 
 import torch
 import numpy as np
@@ -12,6 +13,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStream
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from trainer.trainer_utils import safe_math_eval
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 st.set_page_config(page_title="MiniMind", initial_sidebar_state="collapsed")
 
@@ -103,7 +107,8 @@ LANG_TEXTS = {
     }
 }
 
-def get_text(key):
+def get_text(key: str) -> str:
+    """Resolve a UI label from the session language, then Chinese, then the key."""
     lang = st.session_state.get('lang', 'en')
     return LANG_TEXTS.get(lang, {}).get(key, LANG_TEXTS['zh'].get(key, key))
 
@@ -125,7 +130,8 @@ TOOL_SHORT_NAMES = {
     'get_exchange_rate': '汇率', 'translate_text': '翻译'
 }
 
-def execute_tool(tool_name, args):
+def execute_tool(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Return a local demo result or an error mapping for the supplied tool arguments."""
     import datetime
     try:
         if tool_name == 'calculate_math':
@@ -150,10 +156,12 @@ def execute_tool(tool_name, args):
         return {"error": str(e)}
 
 
-def process_assistant_content(content, is_streaming=False):
+def process_assistant_content(content: str, is_streaming: bool = False) -> str:
+    """Render assistant markup for the UI, including partial thinking during streaming."""
     # 处理tool_call标签，格式化显示
     if '<tool_call>' in content:
-        def format_tool_call(match):
+        def format_tool_call(match: re.Match[str]) -> str:
+            """Render a parsed tool call as HTML or keep the source match on failure."""
             try:
                 tc = json.loads(match.group(1))
                 name = tc.get('name', 'unknown')
@@ -175,7 +183,8 @@ def process_assistant_content(content, is_streaming=False):
             return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">思考中...</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto; display: flex; flex-direction: column-reverse;"><div style="margin-bottom: auto;">{content.strip().replace(chr(10), "<br>")}</div></div></details>'
 
     if '<think>' in content and '</think>' in content:
-        def format_think(match):
+        def format_think(match: re.Match[str]) -> str:
+            """Render a completed nonempty thinking block as collapsible HTML."""
             think_content = match.group(2)
             if think_content.replace('\n', '').strip():  # 不是全换行
                 return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">已思考</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto;">{think_content.strip()}</div></details>'
@@ -183,13 +192,15 @@ def process_assistant_content(content, is_streaming=False):
         content = re.sub(r'(<think>)(.*?)(</think>)', format_think, content, flags=re.DOTALL)
 
     if '<think>' in content and '</think>' not in content:
-        def format_think_in_progress(match):
+        def format_think_in_progress(match: re.Match[str]) -> str:
+            """Render an open thinking block in the streaming view."""
             tc = match.group(1)
             return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">思考中...</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto; display: flex; flex-direction: column-reverse;"><div style="margin-bottom: auto;">{tc.strip().replace(chr(10), "<br>")}</div></div></details>'
         content = re.sub(r'<think>(.*?)$', format_think_in_progress, content, flags=re.DOTALL)
 
     if '<think>' not in content and '</think>' in content:
-        def format_think_no_start(match):
+        def format_think_no_start(match: re.Match[str]) -> str:
+            """Render thinking text that ends with a closing tag but has no start tag."""
             think_content = match.group(1)
             if think_content.replace('\n', '').strip():
                 return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">已思考</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto;">{think_content.strip()}</div></details>'
@@ -200,7 +211,8 @@ def process_assistant_content(content, is_streaming=False):
 
 
 @st.cache_resource
-def load_model_tokenizer(model_path):
+def load_model_tokenizer(model_path: str) -> 'tuple[PreTrainedModel, PreTrainedTokenizerBase]':
+    """Cache the loaded tokenizer and eval model, using float16 on CUDA."""
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         trust_remote_code=True
@@ -214,12 +226,14 @@ def load_model_tokenizer(model_path):
     return model, tokenizer
 
 
-def clear_chat_messages():
+def clear_chat_messages() -> None:
+    """Delete displayed and model-facing message lists from session state."""
     del st.session_state.messages
     del st.session_state.chat_messages
 
 
-def init_chat_messages():
+def init_chat_messages() -> list[dict[str, Any]]:
+    """Render existing messages or initialize both histories, then return displayed history."""
     if "messages" in st.session_state:
         for i, message in enumerate(st.session_state.messages):
             if message["role"] == "assistant":
@@ -235,7 +249,11 @@ def init_chat_messages():
 
     return st.session_state.messages
 
-def regenerate_answer(index):
+def regenerate_answer(index: int) -> None:
+    """Remove the last entry of each history and rerun the Streamlit script.
+
+    index is accepted from the UI callback. Removal always targets the tail.
+    """
     st.session_state.messages.pop()
     st.session_state.chat_messages.pop()
     st.rerun()
@@ -304,7 +322,8 @@ st.markdown(
 )
 
 
-def setup_seed(seed):
+def setup_seed(seed: int) -> None:
+    """Seed Python, NumPy and PyTorch and set deterministic cuDNN flags."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -314,7 +333,8 @@ def setup_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 
-def main():
+def main() -> None:
+    """Render the chat UI and stream model replies into the current session."""
     model, tokenizer = load_model_tokenizer(model_path)
 
     if "messages" not in st.session_state:

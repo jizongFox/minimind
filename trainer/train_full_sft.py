@@ -18,10 +18,25 @@ from model.model_minimind import MiniMindConfig
 from dataset.lm_dataset import SFTDataset
 from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype
 
+from typing import TYPE_CHECKING, Iterable, Sequence
+
+if TYPE_CHECKING:
+    from jaxtyping import Int64
+    from torch import Tensor
+    from trainer.trainer_utils import MetricsLogger
+
+    Batch = Sequence[Int64[Tensor, "batch seq"]]
+
 warnings.filterwarnings('ignore')
 
 
-def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
+def train_epoch(epoch: int, loader: 'Iterable[Batch]', iters: int, start_step: int = 0, wandb: 'MetricsLogger | None' = None) -> None:
+    """Fine-tune on (batch, seq) IDs and unshifted assistant-masked labels.
+
+    epoch is zero-based, iters is the full minibatch count, and start_step
+    is the consumed prefix. Accumulate gradients on the module's model, log
+    through the optional tracker, and write full-model and resume checkpoints.
+    """
     start_time = time.time()
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)

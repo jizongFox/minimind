@@ -3,6 +3,7 @@ datasketch==1.6.4
 Flask==3.0.3
 Flask_Cors==4.0.0
 jieba==0.42.1
+jaxtyping==0.3.7
 jsonlines==4.0.0
 marshmallow==3.22.0
 ngrok==1.4.0

@@ -3,6 +3,7 @@
 import os
 import json
 from tokenizers import decoders, models, pre_tokenizers, trainers, Tokenizer
+from typing import Iterator
 
 DATA_PATH = '../dataset/sft_t2t_mini.jsonl'
 TOKENIZER_DIR = '../model_learn_tokenizer/'
@@ -10,13 +11,19 @@ VOCAB_SIZE = 6400
 SPECIAL_TOKENS_NUM = 36
 MAX_LINES = 0  # 0 表示读取全部；设为正数则只取前 N 条（快速试跑）
 
-def get_texts(data_path, max_lines=MAX_LINES):
+def get_texts(data_path: str, max_lines: int = MAX_LINES) -> Iterator[str]:
     """逐行产出用于训练 BPE 的文本，兼容两种主线数据格式。
 
     pretrain_t2t(_mini).jsonl 是 {"text": ...}，
     sft_t2t(_mini).jsonl 是 {"conversations": [{"role":..., "content":...}, ...]}。
     原先只解析 conversations，所以把 DATA_PATH 指向预训练语料时一条文本都取不到，
     BPE 仅基于 initial_alphabet 训练，产出一个没有任何 merge 的词表，且全程不报错。
+
+    Yields:
+        非空文本。max_lines 为正数时限制产出条数，为 0 时读到文件末尾。
+
+    Raises:
+        ValueError: 没有可用文本。
     """
     used = 0
     with open(data_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -42,7 +49,8 @@ def get_texts(data_path, max_lines=MAX_LINES):
             f'继续训练只会得到一个空词表。'
         )
 
-def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPECIAL_TOKENS_NUM):
+def train_tokenizer(data_path: str, tokenizer_dir: str, vocab_size: int, special_tokens_num: int = SPECIAL_TOKENS_NUM) -> None:
+    """训练 byte-level BPE，并写入词表、合并规则和聊天模板配置。"""
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     
@@ -126,7 +134,8 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
         json.dump(config, f, ensure_ascii=False, indent=4)
     print("Tokenizer training completed.")
 
-def eval_tokenizer(tokenizer_dir):
+def eval_tokenizer(tokenizer_dir: str) -> None:
+    """打印指定词表的聊天往返结果、字符/token 比和字节缓冲解码示例。"""
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
     messages = [
