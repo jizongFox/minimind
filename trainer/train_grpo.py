@@ -49,6 +49,7 @@ def calculate_rewards(prompts: list[str], responses: list[str], reward_model: LM
 
         for i in range(batch_size):
             for j in range(args.num_generations):
+                # 第 i 个提示的 G 个回答连续排列，随后可直接 reshape 为 [B,G] 做组内统计。
                 response_idx = i * args.num_generations + j
                 response = responses[response_idx]
                 prompt = prompts[i]
@@ -57,6 +58,7 @@ def calculate_rewards(prompts: list[str], responses: list[str], reward_model: LM
                 matches = re.findall(pattern, prompt, re.DOTALL)
                 messages = [{"role": role, "content": content.strip()} for role, content in matches]
                 answer = response
+                # 按字符数给长度和思考格式打分。重复惩罚与奖励模型只看拆分出的答案，总分不再裁剪。
                 rewards[response_idx] += 0.5 if 20 <= len(response.strip()) <= 800 else -0.5
                 if '</think>' in response:
                     thinking_content, answer_content = response.split('</think>', 1)
@@ -108,6 +110,7 @@ def grpo_train_epoch(
         old_per_token_logps = rollout_result.per_token_logps.to(args.device).detach()
         prompt_lens = rollout_result.prompt_lens.to(args.device)
         full_mask = (outputs != tokenizer.pad_token_id).long()
+        # N=B*G，回答宽度 R。第 i 行回答 j 的预测位置为 P_i+j-1，掩码则写到 P_i+j。
         logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)
         full_mask.scatter_(1, logp_pos + 1, rollout_result.completion_mask.to(args.device, dtype=full_mask.dtype))
 
@@ -116,6 +119,7 @@ def grpo_train_epoch(
         with autocast_ctx:
             res = model(outputs, attention_mask=full_mask)
             aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
+            # [N,S-1,V] 先沿词表取实际下一词的 log p，再沿时间轴抽取回答区间 [N,R]。
             per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
 
         with torch.no_grad():
@@ -136,28 +140,35 @@ def grpo_train_epoch(
                     Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
                 Logger('='*100)
 
+        # DeepSeekMath (arXiv 2402.03300, §4.1.2) 的组内基线。此处用总体标准差加 1e-4。
+        # 同组奖励相等时 A=0。每行的所有回答 token 共用一个优势，KL 项仍可产生梯度。
         grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
         advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
 
+        # 保留首个有效 EOS 及之前的有效位置。未生成 EOS 时只排除后端补齐的部分。
         completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
         is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
         eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
         completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
 
+        # 两个比值用途不同。exp(d)=π_ref/π 用于 KL 惩罚，ratio=π/π_old 衡量采样后的策略变化。
         kl_div = ref_per_token_logps - per_token_logps
         per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
         ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
         if args.loss_type == "cispo":
+            # CISPO 分支把上限裁剪后的比值视为常数。策略项的梯度为 -min(r,c) A ∇log π。
             clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
             per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
         else:
+            # DeepSeekMath Eq. 3 的裁剪项取负用于最小化，r 和裁剪后的 r 都保留计算图。
             clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
             per_token_loss1 = ratio * advantages.unsqueeze(1)
             per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
             per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+        # 先按各自行长归一化，再等权平均 N 行。有限损失下空行贡献 0，仍计入 N。
         policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
         loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
         loss.backward()
@@ -174,6 +185,7 @@ def grpo_train_epoch(
             current_aux_loss = aux_loss.item()
             avg_reward_val = rewards.mean().item()
             avg_len_val = completion_mask.sum(dim=1).float().mean().item()
+            # 日志汇总所有有效 token 的平均 d，可为负。训练惩罚使用 exp(d)-d-1。
             kl_ref_val = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(completion_mask.sum().item(), 1)
             advantages_mean_val = advantages.mean().item()
             advantages_std_val = advantages.std().item()
@@ -306,6 +318,7 @@ if __name__ == "__main__":
     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler)
     iters = len(loader_for_count)
+    # 每轮末尾不足一组的梯度也会提交，因此按轮向上取整计算余弦调度的更新次数。
     total_optimizer_steps = math.ceil(iters / args.accumulation_steps) * args.epochs
     scheduler = CosineAnnealingLR(optimizer, T_max=total_optimizer_steps, eta_min=args.learning_rate / 10)
     

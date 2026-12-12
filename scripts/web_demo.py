@@ -374,6 +374,7 @@ def main() -> None:
 
         tools = [t for t in TOOLS if t['function']['name'] in st.session_state.get('selected_tools', [])] or None
         sys_prompt = [] if tools else [{"role": "system", "content": "你是MiniMind，一个乐于助人、知识渊博的AI助手。请用完整且友好的方式回答用户问题。"}]
+        # 历史条数另加 1 以保留刚输入的提问。工具返回也占用消息窗口中的位置。
         st.session_state.chat_messages = sys_prompt + st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
         template_kwargs = {"tokenize": False, "add_generation_prompt": True}
         if st.session_state.get('enable_thinking', False):
@@ -385,6 +386,8 @@ def main() -> None:
         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
 
         streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        # Transformers 的 max_length 按总长度计，因此使用提示长度 P 加本轮新增预算 R。
+        # 工具返回改变 P，下一轮需重新分词并计算上限。自定义 generate 可能只读取 max_new_tokens。
         generation_kwargs = {
             "input_ids": inputs.input_ids,
             "max_length": inputs.input_ids.shape[1] + st.session_state.max_new_tokens,

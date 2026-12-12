@@ -66,6 +66,7 @@ def train_tokenizer(data_path: str, tokenizer_dir: str, vocab_size: int, special
         "<tool_response>", "</tool_response>",
         "<think>", "</think>"
     ]
+    # 预留槽位 = 目标数量减去固定标记数。差值非正时，range 为空，固定标记仍全部保留。
     num_buffer = special_tokens_num - len(special_tokens_list + additional_tokens_list)
     buffer_tokens = [f"<|buffer{i}|>" for i in range(1, num_buffer + 1)] # 预留一定数量的token位置
     all_special_tokens = special_tokens_list + additional_tokens_list + buffer_tokens
@@ -76,6 +77,7 @@ def train_tokenizer(data_path: str, tokenizer_dir: str, vocab_size: int, special
         special_tokens=all_special_tokens
     )
     texts = get_texts(data_path)
+    # 从字节字母表开始，BPE 反复合并高频相邻符号对。目标词表容量也包括预留标记。
     tokenizer.train_from_iterator(texts, trainer=trainer)
     tokenizer.decoder = decoders.ByteLevel()
     tokenizer.add_special_tokens(special_tokens_list)
@@ -175,6 +177,7 @@ def eval_tokenizer(tokenizer_dir: str) -> None:
         encoded = tokenizer.encode(text)
         token_count = len(encoded)
         char_count = len(text)
+        # 按 Unicode 码点计字符。最终取各样本 chars/token 的算术平均，每个样本等权。
         compression_ratio = char_count / token_count
         total_compression += compression_ratio
         print(f"样本 {i+1} | 字符数: {char_count:4} | Tokens: {token_count:3} | 压缩率: {compression_ratio:.2f}")

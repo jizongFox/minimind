@@ -36,6 +36,11 @@ warnings.filterwarnings('ignore')
 
 # 自定义的Critic模型，继承自MiniMindLM
 class CriticModel(MiniMindForCausalLM):
+    """Estimate V(s_t) from the prefix ending at position t.
+
+    The value head reduces hidden width H to one number per position.
+    The trainer uses V(s_t) as the baseline for the token at t+1.
+    """
     def __init__(self, params: MiniMindConfig) -> None:
         """Build a MiniMind decoder with a scalar value head per position."""
         super().__init__(params)
@@ -54,6 +59,7 @@ class CriticModel(MiniMindForCausalLM):
         # 使用基础模型获取隐藏状态
         outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
         hidden_states = self.model.norm(outputs[0])
+        # V[b,t] = wᵀh[b,t] + bias。只压去最后的单维，batch=1 时依然返回 [B,T]。
         # 使用value_head获取价值估计
         values = self.value_head(hidden_states).squeeze(-1)
         return values
@@ -73,6 +79,7 @@ def calculate_rewards(prompts: list[str], responses: list[str], reward_model: LM
             matches = re.findall(pattern, prompt, re.DOTALL)
             messages = [{"role": role, "content": content.strip()} for role, content in matches]
             answer = response
+            # 长度阈值使用去除首尾空白后的字符数。格式分与去重惩罚叠加在模型分上，总分未再截断。
             rewards[i] += 0.5 if 20 <= len(response.strip()) <= 800 else -0.5
             if '</think>' in response:
                 thinking_content, answer_content = response.split('</think>', 1)
@@ -146,10 +153,13 @@ def ppo_train_epoch(
         B = len(prompts)
         resp_labels = completion_ids
         resp_idx = torch.arange(resp_labels.size(1), device=gen_out.device).unsqueeze(0)
+        # 对第 i 行，回答的第 j 个 token 位于 P_i+j，预测它的 logit 和基线都取前一位置。
+        # [B,1] + [1,R] → [B,R]，P_i 由引擎的 padding 方式决定。
         logp_pos = prompt_lens.unsqueeze(1) - 1 + resp_idx
         resp_pad_mask = rollout_result.completion_mask.to(args.device).bool()
         full_mask.scatter_(1, logp_pos + 1, resp_pad_mask.to(full_mask.dtype))
         resp_lengths = resp_pad_mask.sum(dim=1); valid_resp = resp_lengths > 0; eos_mask = resp_labels.eq(tokenizer.eos_token_id) & resp_pad_mask
+        # 包含首个有效 EOS。空回答的长度占位为 1，但 resp_pad_mask 和 valid_resp 排除其贡献。
         has_eos = eos_mask.any(dim=1); eos_pos = torch.argmax(eos_mask.int(), dim=1)
         resp_lengths = torch.where(has_eos, eos_pos + 1, resp_lengths).long().clamp(min=1)
         resp_policy_mask = ((resp_idx < resp_lengths.unsqueeze(1)) & resp_pad_mask).float()
@@ -165,6 +175,8 @@ def ppo_train_epoch(
             last_idx = resp_lengths - 1  # [B]
             token_rewards[torch.arange(B, device=args.device)[valid_resp], last_idx[valid_resp]] += rewards[valid_resp]  # 末尾加外部奖励
 
+            # GAE (arXiv 1506.02438, Eq. 16) 在此截断到回答末尾，末端 V_next=0。
+            # A_t = Σ_l (γλ)^l δ_{t+l}，反向递推只需保留每行的下一个优势 [B]。
             gen_len = old_resp_values.size(1); lastgaelam = torch.zeros(B, device=args.device); advs_rev = []
             for t in reversed(range(gen_len)):
                 nv = old_resp_values[:, t + 1] if t < gen_len - 1 else 0.0
@@ -174,6 +186,8 @@ def ppo_train_epoch(
             advantages = torch.stack(advs_rev[::-1], dim=1)  # [B, R]
             returns = advantages + old_resp_values  # [B, R]
 
+            # critic 的目标先用原始优势构造。actor 使用全部有效 token 的总体均值和方差，
+            # 分母下限防止空掩码除零，方差加 1e-8 使常量优势也可归一化。两者均为固定目标。
             adv_mean = (advantages * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
             adv_var = ((advantages - adv_mean) ** 2 * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
             advantages = (advantages - adv_mean) * torch.rsqrt(adv_var + 1e-8) * resp_policy_mask
@@ -216,6 +230,7 @@ def ppo_train_epoch(
                                f"ratio_min={torch.exp(_lrv).min().item():.6f} "
                                f"dropout={getattr(lm_config, 'dropout', None)} "
                                f"training={actor_model.training}")
+                # 早停指标为 ½ mean_valid(log π_new - log π_old)²，跨进程平均各自的标量。
                 approx_kl = (0.5 * (log_ratio ** 2) * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
                 
                 # 同步各卡的 approx_kl，防止某卡 break 而其它卡继续导致 DDP 死锁
@@ -229,12 +244,17 @@ def ppo_train_epoch(
                 ratio = torch.exp(log_ratio)
                 clipfrac = ((((ratio - 1.0).abs() > args.clip_epsilon).float() * resp_policy_mask[inds]).sum()
                             / resp_policy_mask[inds].sum().clamp(min=1))
+                # 训练惩罚比较参考策略和当前策略。d = log π_ref - log π_new，逐 token 取 exp(d)-d-1。
                 kl_ref_penalty = ((torch.exp(ref_resp_logp[inds] - mb_resp_logp) - (ref_resp_logp[inds] - mb_resp_logp) - 1.0)
                                   * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
+                # PPO (arXiv 1707.06347, Eq. 7) 的目标取负后，min 变为 max。
+                # r=π_new/π_old。A>0 时限制提高概率的收益，A<0 时限制降低概率的收益。
                 policy_loss = ((torch.max(-advantages[inds] * ratio,
                                           -advantages[inds] * torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon))
                                * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
                                + args.kl_coef * kl_ref_penalty)
+                # 将新估计限制到旧值 ± cliprange_value，取裁剪前后较大的平方误差。
+                # 两种损失都按当前 minibatch 有效 token 总数平均，较长回答占更大权重。
                 value_loss = 0.5 * (torch.max((mb_resp_values - returns[inds]) ** 2,
                                               (torch.clamp(mb_resp_values, old_resp_values[inds] - args.cliprange_value,
                                                            old_resp_values[inds] + args.cliprange_value) - returns[inds]) ** 2)
@@ -271,6 +291,7 @@ def ppo_train_epoch(
                     actor_optimizer.zero_grad()
                     critic_optimizer.zero_grad()
 
+        # 每批 rollout 末尾提交不足一组的梯度。缩放分母仍为 accumulation_steps，计数跨批延续。
         if grad_accum_step % args.accumulation_steps != 0:
             clip_grad_norm_(actor_model.parameters(), args.grad_clip)
             clip_grad_norm_(critic_model.parameters(), args.grad_clip)
@@ -284,6 +305,7 @@ def ppo_train_epoch(
         if step % args.save_interval == 0 or step == iters: rollout_engine.update_policy(actor_model)
 
         if is_main_process():
+            # 日志按 minibatch 等权平均，最后一个较小的 minibatch 也记一次。
             critic_loss_val = value_loss_sum / max(log_count, 1)
             reward_val = rewards.mean().item()
             approx_kl_val = kl_sum / max(log_count, 1)
@@ -432,6 +454,7 @@ if __name__ == "__main__":
     critic_optimizer = optim.AdamW(critic_model.parameters(), lr=args.critic_learning_rate)
     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler)
     iters = len(loader_for_count)
+    # 余弦周期按满批估计每轮 minibatch 数。早停、尾批及跨批累积会影响实际更新次数。
     mb_factor = max(1, math.ceil(args.batch_size / args.mini_batch_size))
     total_optimizer_steps = math.ceil(iters * args.epochs * args.ppo_update_iters * mb_factor / args.accumulation_steps)
     actor_scheduler = CosineAnnealingLR(actor_optimizer, T_max=total_optimizer_steps, eta_min=args.learning_rate / 10)

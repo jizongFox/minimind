@@ -34,6 +34,7 @@ def logits_to_log_probs(logits: 'Float[Tensor, "batch seq vocab"]', labels: 'Int
     # logits shape: (batch_size, seq_len, vocab_size)
     # labels shape: (batch_size, seq_len)
     # log_probs shape: (batch_size, seq_len)
+    # log p(y) = z_y - logsumexp_v(z_v)。gather 沿词表选目标，标签必须是有效 ID，掩码在求和时使用。
     log_probs = F.log_softmax(logits, dim=2)
     log_probs_per_token = torch.gather(log_probs, dim=2, index=labels.unsqueeze(2)).squeeze(-1)
     return log_probs_per_token
@@ -50,6 +51,8 @@ def dpo_loss(
     policy's chosen-minus-rejected sum minus the reference's corresponding sum.
     """
     # ref_log_probs 和 policy_log_probs 都是 shape: (batch_size, seq_len)
+    # DPO (arXiv 2305.18290, Eq. 7) 中的回答 log p 按链式法则展开为受监督 token 的和。
+    # [2B,T] → [2B]，没有按长度平均。每对回答可使用不同的有效长度。
     ref_log_probs = (ref_log_probs * mask).sum(dim=1)
     policy_log_probs = (policy_log_probs * mask).sum(dim=1)
 
@@ -63,6 +66,7 @@ def dpo_loss(
     pi_logratios = chosen_policy_log_probs - reject_policy_log_probs
     ref_logratios = chosen_ref_log_probs - reject_ref_log_probs
     logits = pi_logratios - ref_logratios
+    # 令 m=logits，单对损失对 m 的导数为 -β sigmoid(-βm)。策略与参考一致时损失为 log 2。
     loss = -F.logsigmoid(beta * logits)
     return loss.mean()
 
@@ -87,6 +91,7 @@ def train_epoch(
         y_rejected = batch['y_rejected'].to(args.device)
         mask_chosen = batch['mask_chosen'].to(args.device)
         mask_rejected = batch['mask_rejected'].to(args.device)
+        # 数据集已将 y 和 mask 前移一位。沿 batch 拼接，相距 B 行的样本构成一对。
         x = torch.cat([x_chosen, x_rejected], dim=0)
         y = torch.cat([y_chosen, y_rejected], dim=0)
         mask = torch.cat([mask_chosen, mask_rejected], dim=0)
@@ -106,6 +111,7 @@ def train_epoch(
             policy_log_probs = logits_to_log_probs(logits, y)
             
             dpo_loss_val = dpo_loss(ref_log_probs, policy_log_probs, mask, beta=beta)
+            # 参考分数在 no_grad 中计算，梯度来自策略的偏好差和路由损失。每次反传按累积步数缩放。
             loss = dpo_loss_val + outputs.aux_loss
             loss = loss / args.accumulation_steps
 

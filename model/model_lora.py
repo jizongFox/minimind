@@ -12,6 +12,12 @@ if _TYPE_CHECKING:
 
 # 定义Lora网络结构
 class LoRA(nn.Module):
+    """Low-rank update ΔW = (alpha/r) BA for a frozen or trainable base W.
+
+    A[r,in] and B[out,r] use r*(in+out) parameters. For a column vector x
+    the wrapped layer computes Wx + ΔWx (Hu et al., arXiv 2106.09685, Eq. 3
+    and the scaling convention below it). This module returns ΔWx alone.
+    """
     def __init__(self, in_features: int, out_features: int, rank: int, lora_alpha: float | None = None) -> None:
         """Initialize rank-r A and zero B with scaling alpha/r, or 1 when alpha is omitted."""
         super().__init__()
@@ -23,10 +29,12 @@ class LoRA(nn.Module):
         # 矩阵A高斯初始化
         self.A.weight.data.normal_(mean=0.0, std=0.02)
         # 矩阵B全0初始化
+        # 初始 ΔW=0。首轮反向时 ∂L/∂A 含 Bᵀ 因而为零，∂L/∂B 可通过非零的 Ax 获得信号。
         self.B.weight.data.zero_()
 
     def forward(self, x: 'Float[Tensor, "*leading in_features"]') -> 'Float[Tensor, "*leading out_features"]':
         """Apply scaled B(A(x)), mapping (*leading, in_features) to (*leading, out_features)."""
+        # PyTorch 把样本存为行向量，因此实际计算 (x Aᵀ) Bᵀ，最后一维从 in 经 r 到 out。
         return self.B(self.A(x)) * self.scaling
 
 
@@ -45,6 +53,7 @@ def apply_lora(model: 'PreTrainedModel', rank: int = 16, lora_alpha: float | Non
                 layer2: 'LoRA' = lora,
             ) -> 'Float[Tensor, "*leading features"]':
                 """Add the captured base and adapter outputs, each (*leading, features)."""
+                # 两条分支接收同一个 x，逐元素相加等价于用 W + (α/r)BA 做一次线性投影。
                 return layer1(x) + layer2(x)
 
             module.forward = forward_with_lora
@@ -86,6 +95,7 @@ def merge_lora(model: 'PreTrainedModel', lora_path: 'str | PathLike[str]', save_
         if isinstance(module, nn.Linear) and '.lora.' not in name:
             state_dict[f'{name}.weight'] = module.weight.data.clone().cpu().float()
             if hasattr(module, 'lora'):
+                # [out,r] @ [r,in] → [out,in]，可直接与权重相加。合并后半精度舍入可能改变末位。
                 delta = (module.lora.B.weight.data.float() @ module.lora.A.weight.data.float()) * module.lora.scaling.float()
                 state_dict[f'{name}.weight'] += delta.cpu()
             state_dict[f'{name}.weight'] = state_dict[f'{name}.weight'].half()

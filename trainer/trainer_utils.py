@@ -46,6 +46,8 @@ def get_model_params(model: torch.nn.Module, config: 'PretrainedConfig') -> None
     n_shared = getattr(config, 'n_shared_experts', 0)
     expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.experts.0.' in n) / 1e6
     shared_expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.shared_experts.0.' in n) / 1e6
+    # 假设各路由专家同宽，用所有层的 0 号专家估算一条路径。共享专家始终计入活跃参数。
+    # 因而 active = total - (路由专家数 - 每词启用数) * expert，单位为百万参数。
     base = total - (expert * n_routed) - (shared_expert * n_shared)
     active = base + (expert * n_active) + (shared_expert * n_shared)
     if active < total: Logger(f'Model Params: {total:.2f}M-A{active:.2f}M')
@@ -87,6 +89,7 @@ def get_lr(current_step: int, total_steps: int, lr: float, warmup_ratio: float =
     # Training loops pass one-based steps; step 0 is before the first update.
     if warmup > 0 and current_step <= warmup:
         return lr * current_step / warmup
+    # 预热结束后令 u=(step-warmup)/(total-warmup)。0.55+0.45 cos(πu) 在 [0,1] 上从 1 降到 0.1。
     angle = math.pi * (current_step - warmup) / max(1, total_steps - warmup)
     return lr * (0.1 + 0.45 * (1 + math.cos(angle)))
 
@@ -175,6 +178,7 @@ def lm_checkpoint(
             saved_ws = ckp_data.get('world_size', 1)
             current_ws = dist.get_world_size() if dist.is_initialized() else 1
             if saved_ws != current_ws:
+                # 每卡批量相同时，用 step*world_size 近似已消费的全局批数，向下取整到新步数。
                 ckp_data['step'] = ckp_data['step'] * saved_ws // current_ws
                 Logger(f'GPU数量变化({saved_ws}→{current_ws})，step已自动转换为{ckp_data["step"]}')
             return ckp_data
@@ -197,12 +201,16 @@ def init_model(
         model.load_state_dict(weights, strict=False)
 
     get_model_params(model, lm_config)
+    # 这里只统计允许求导的标量参数，单位为百万。后续冻结权重或挂载适配器会改变此值。
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
     return model.to(device), tokenizer
 
 
 # ======== 跳过批次采样器 ========
 class SkipBatchSampler(Sampler):
+    """Resume at a batch boundary. With N indices and batch size B, the
+    remaining length is max(0, ceil(N/B) - skip_batches), including a tail.
+    """
     def __init__(self, sampler: 'IndexSource', batch_size: int, skip_batches: int = 0) -> None:
         """Wrap a sized sampler and record how many initial batches to skip."""
         self.sampler = sampler
@@ -227,12 +235,14 @@ class SkipBatchSampler(Sampler):
 
     def __len__(self) -> int:
         """Count remaining batches using ceiling division, bounded below by zero."""
+        # 整数形式 ceil(N/B) = (N+B-1)//B，最后一个不足 B 的批次也占一步。
         total_batches = (len(self.sampler) + self.batch_size - 1) // self.batch_size
         return max(0, total_batches - self.skip_batches)
 
 
 # ======== 奖励模型 ========
 class LMForRewardModel:
+    """Map a dialogue and answer to a single clipped reward before task bonuses."""
     def __init__(self, model_path: str, device: str | torch.device = "cuda", dtype: torch.dtype = torch.float16) -> None:
         """Load the checkpoint's reward model and tokenizer and switch to evaluation mode."""
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
@@ -250,6 +260,7 @@ class LMForRewardModel:
             {"role": "user", "content": message_context},
             {"role": "assistant", "content": response}
         ]
+        # 将历史和最后问题合为单条 user 消息。推理标量按 min(max(score,-3),3) 限幅。
         score = self.model.get_score(self.tokenizer, eval_messages)
         return max(min(score, 3.0), -3.0)
 
@@ -259,6 +270,7 @@ def safe_math_eval(expression: object) -> int | float | complex:
     """对模型生成的数学表达式求值：支持 + - * / // % **、math 白名单函数与 pi/e/tau 常量。"""
     def pow_guard(base: int | float | complex, exp: int | float | complex) -> int | float | complex:  # 幂运算统一走这里，拦截 9**9**9 / 10**99999 这类把进程算死的输入
         """Apply exponentiation subject to the exponent and magnitude guards."""
+        # 对 |base|>1，用 |exp| log10|base| 估计十进制量级，负指数也采用同样的保守上限。
         if abs(exp) > 1e4 or (abs(base) > 1 and abs(exp) * math.log10(abs(base)) > 100): raise ValueError('幂运算结果过大')
         return base ** exp
     def resolve(node: ast.AST) -> str | None:  # 同时兼容 sqrt(4) 与 math.sqrt(4) 两种写法
@@ -271,6 +283,7 @@ def safe_math_eval(expression: object) -> int | float | complex:
         name = resolve(node)
         if name in consts: return consts[name]
         if isinstance(node, ast.UnaryOp): return unary_ops[type(node.op)](walk(node.operand))
+        # 语法树编码括号、优先级及结合方向。先分别求出两个子式，保留减法和除法的左右顺序。
         if isinstance(node, ast.BinOp): return bin_ops[type(node.op)](walk(node.left), walk(node.right))
         if isinstance(node, ast.Call) and not node.keywords: return funcs[resolve(node.func)](*map(walk, node.args))
         raise ValueError(f'不支持的表达式语法: {type(node).__name__}')
@@ -293,5 +306,6 @@ def rep_penalty(text: str, n: int = 3, cap: float = 0.5) -> float:
     cjk = ("\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
            "\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f")
     toks = re.findall(rf"[{cjk}]|[^\W{cjk}]+|[^\w\s]", text.lower())
+    # L 个分词产生 max(0,L-n+1) 个重叠窗口。每种 n-gram 的首次出现免罚，重复占比达一半时封顶。
     grams = [tuple(toks[i:i + n]) for i in range(len(toks) - n + 1)]
     return min(cap, (len(grams) - len(set(grams))) * cap * 2 / len(grams)) if grams else 0.0

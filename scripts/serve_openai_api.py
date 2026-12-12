@@ -48,6 +48,7 @@ def init_model(args: argparse.Namespace) -> 'tuple[PreTrainedModel, PreTrainedTo
             load_lora(model, f'../{args.save_dir}/{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth')
     else:
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
+    # 按百万个参数元素计数。MoE 的全部专家均计入，单个 token 只激活其中一部分。
     print(f'MiniMind模型参数量: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M(illion)')
     if torch.device(device).type == 'cuda': model = model.half()
     return model.eval().to(device), tokenizer
@@ -130,6 +131,7 @@ def generate_stream_response(
 
         def _generate() -> None:
             """Generate one completion and signal worker failures through the queue."""
+            # 单行提示 [1,P] 最多追加 max_tokens 个位置。温度 0 走贪心分支，避免用零做温度缩放。
             try:
                 model.generate(
                     inputs.input_ids,
@@ -191,6 +193,7 @@ def generate_stream_response(
                 field = 'content' if thinking_ended else 'reasoning_content'
                 pos = pending.find(marker)
                 if pos < 0:
+                    # 取 pending 后缀与标记真前缀的最大重合长度，只输出确定不属于标记的字符。
                     keep = next((n for n in range(len(marker) - 1, 0, -1)
                                  if pending.endswith(marker[:n])), 0)
                     end = len(pending) - keep
@@ -257,6 +260,7 @@ def chat_completions(request: ChatRequest):
                     top_p=request.top_p,
                     temperature=request.temperature
                 )
+                # [1,P+R] 去掉长度 P 的提示，仅解码 R 个新 ID，与流式 skip_prompt 的边界一致。
                 answer = tokenizer.decode(generated_ids[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
             content, reasoning_content, tool_calls = parse_response(answer)
             message = {"role": "assistant", "content": content}

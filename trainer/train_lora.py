@@ -51,6 +51,7 @@ def train_epoch(
 
         with autocast_ctx:
             res = model(input_ids, labels=labels)
+            # 冻结的基座仍传递上游梯度。每批将监督损失与路由损失之和除以累积步数，尾组沿用该分母。
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
@@ -58,6 +59,7 @@ def train_epoch(
 
         if step % args.accumulation_steps == 0 or step == iters:
             scaler.unscale_(optimizer)
+            # 在还原梯度尺度后只计算适配器的联合 L2 范数，所有 A、B 矩阵共享裁剪系数。
             torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
@@ -143,6 +145,7 @@ if __name__ == "__main__":
     apply_lora(model, rank=args.lora_rank, lora_alpha=args.lora_alpha)
     
     # 统计参数
+    # 此时总数已经包含适配器，统计比例为 n_lora / (n_base + n_lora)。
     total_params = sum(p.numel() for p in model.parameters())
     lora_params_count = sum(p.numel() for name, p in model.named_parameters() if 'lora' in name)
     Logger(f"LLM 总参数量: {total_params / 1e6:.3f} M")

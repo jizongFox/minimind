@@ -41,6 +41,7 @@ def distillation_loss(
     'none', where it has the input shape. Empty batchmean keeps a zero-valued
     student gradient path. Teacher probabilities are detached.
     """
+    # batchmean 以首维为分母。没有有效 token 时返回与学生计算图相连的零标量。
     if student_logits.size(0) == 0 and reduction == 'batchmean':
         return student_logits.sum() * 0.0
     with torch.no_grad():
@@ -48,6 +49,8 @@ def distillation_loss(
 
     student_log_probs = F.log_softmax(student_logits / temperature, dim=-1)
 
+    # F.kl_div(log q, p) 逐项计算 p*(log p-log q)，p 为教师概率，q 为学生概率。
+    # 乘 T² 补偿高温软目标梯度量级的衰减，见 Hinton et al. (arXiv 1503.02531, §2)。
     kl = F.kl_div(
         student_log_probs,
         teacher_probs,
@@ -77,6 +80,7 @@ def train_epoch(
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
+        # [B,T-1] 位置 t 标记目标 labels[t+1] 是否参与监督。CE 与 KL 使用同一个位置集合。
         loss_mask = (labels[..., 1:] != -100).float()
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
         for param_group in optimizer.param_groups:
@@ -92,6 +96,7 @@ def train_epoch(
             with torch.no_grad():
                 teacher_logits = teacher_model(input_ids).logits[..., :-1, :].contiguous()
                 vocab_size_student = student_logits.size(-1)
+                # 先裁到共享词表再 softmax，教师概率在保留的词上重新归一化，要求两侧 ID 语义一致。
                 teacher_logits = teacher_logits[..., :vocab_size_student]
 
         # ========== 计算损失 ==========
@@ -104,12 +109,14 @@ def train_epoch(
             ignore_index=-100,
             reduction='none'
         )
+        # 展平后按有效 token 总数 N 平均，较长回答占更大权重。1e-8 避免 N=0 时除零。
         ce_loss_raw = torch.sum(ce_loss * loss_mask_flat) / (loss_mask_flat.sum() + 1e-8)
         if lm_config_student.use_moe: ce_loss = ce_loss_raw + res.aux_loss
         else: ce_loss = ce_loss_raw
 
         # 2) Distillation Loss
         if teacher_model is not None:
+            # [B*(T-1),V] → [N,V]。batchmean 在此与 CE 使用相同的 token 计数。
             distill_loss = distillation_loss(
                 student_logits.view(-1, student_logits.size(-1))[loss_mask_flat == 1],
                 teacher_logits.view(-1, teacher_logits.size(-1))[loss_mask_flat == 1],
@@ -118,7 +125,7 @@ def train_epoch(
         else:
             distill_loss = torch.tensor(0.0, device=args.device)
 
-        # 3) 总损失 = alpha * CE + (1-alpha) * Distill
+        # 3) 总损失 = alpha * CE + (1-alpha) * Distill。MoE 辅助项也受 alpha 缩放。
         loss = (alpha * ce_loss + (1 - alpha) * distill_loss) / args.accumulation_steps
 
         scaler.scale(loss).backward()

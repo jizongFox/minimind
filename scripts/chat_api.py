@@ -13,6 +13,7 @@ while True:
     conversation_history.append({"role": "user", "content": query})
     response = client.chat.completions.create(
         model="minimind-local:latest",
+        # 窗口按消息条数计，0 表示只发送当前提问，避免 [-0:] 取出整段历史。
         messages=conversation_history[-(history_messages_num or 1):],
         stream=stream,
         temperature=0.8,

@@ -41,18 +41,22 @@ def train_epoch(epoch: int, loader: 'Iterable[Batch]', iters: int, start_step: i
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
+        # 学习率按全局 minibatch 编号推进。累积期间每步覆盖 lr，优化器使用提交时的值。
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
         with autocast_ctx:
             res = model(input_ids, labels=labels)
+            # 每批先按有效下一词数平均 CE，再加各层路由损失。累积 K 批相当于等权平均批梯度，
+            # 每批有效词数不同也不会重新加权。尾组不足 K 批时仍除以 K。
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
+            # 先还原梯度尺度，再按所有参数合并后的 L2 范数统一缩放，保持梯度方向。
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
@@ -67,6 +71,7 @@ def train_epoch(epoch: int, loader: 'Iterable[Batch]', iters: int, start_step: i
             current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
             current_logits_loss = current_loss - current_aux_loss
             current_lr = optimizer.param_groups[-1]['lr']
+            # 以本次续训以来的平均秒数/批估计剩余时间，向下取整到分钟。
             eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})

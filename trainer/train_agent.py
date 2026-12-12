@@ -130,6 +130,7 @@ def rollout_single(
     response_old_logps = []
     final_context = ""
     unfinished = False
+    # 每条轨迹只做一次 Bernoulli(thinking_ratio) 抽样，各轮复用同一模板模式。
     open_thinking = random.random() < thinking_ratio
     for turn in range(max_turns):
         context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=open_thinking)
@@ -143,6 +144,7 @@ def rollout_single(
             max_new_tokens=max_new_tokens,
             temperature=0.8,
         )
+        # 后端将有效回答放在前缀，故掩码求和等于有效长度。保留 ID 和旧策略 log p 的一一对应。
         valid_len = int(rollout_result.completion_mask[0].sum().item())
         new_ids = rollout_result.completion_ids[0, :valid_len].tolist()
         new_logps = rollout_result.per_token_logps[0, :valid_len].tolist()
@@ -151,6 +153,7 @@ def rollout_single(
         new_text = rollout_result.completions[0]
         all_outputs.append(new_text)
         response_ids.extend(new_ids)
+        # 每轮 EOS 仍进入上下文，但不参与策略损失，后续轮次的生成位置仍可参与训练。
         response_mask.extend([int(t != tokenizer.eos_token_id) for t in new_ids])
         response_old_logps.extend(new_logps)
         final_context = context + new_text
@@ -176,6 +179,7 @@ def rollout_single(
         if new_ids and new_ids[-1] == tokenizer.eos_token_id and obs_delta[:1] == [tokenizer.eos_token_id]:
             obs_delta = obs_delta[1:]
         observe_context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=not unfinished, tools=tools, open_thinking=open_thinking)
+        # 工具观察是下一步的条件，而非策略采样。用零填充 mask 和旧 log p，保持时间轴等长。
         response_ids.extend(obs_delta)
         response_mask.extend([0] * len(obs_delta))
         response_old_logps.extend([0.0] * len(obs_delta))
@@ -203,6 +207,7 @@ def rollout_batch(
     all_response_old_logps = []
     all_turn_outputs = []
     all_unfinished = []
+    # 样本 i 的第 j 次生成占第 i*num_gen+j 行，组内标准化依赖这个连续布局。
     for messages, tools in zip(messages_batch, tools_batch):
         for _ in range(num_gen):
             msgs_copy = [dict(m) for m in messages]
@@ -221,6 +226,7 @@ def rollout_batch(
 def validate_gt_in_text(text: object, gt_list: 'Iterable[GroundTruth]') -> 'set[GroundTruth]':
     """Find ground-truth values by numeric tolerance of 1e-6 or case-insensitive substring."""
     text, text_num = str(text), str(text).replace(',', '')
+    # 数值使用严格绝对误差 |g-n| < 1e-6。集合按原始 g 去重，重复命中不会累加。
     nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
     return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
 
@@ -274,10 +280,12 @@ def calculate_rewards(
                 name, raw = tool_call["name"], tool_call["arguments"]
                 check = CHECK_ARGS.get(name)
                 valid_call_count += int(bool(name in valid_names and check and check(raw)))
+            # 有效调用数与目标数的绝对差，加上每一次无效调用。完全匹配才给正奖励。
             tool_gap = abs(valid_call_count - len(gt)) + max(0, len(tool_calls) - valid_call_count)  # tool数差值
             reward += 0.5 if tool_gap == 0 else -0.5 * tool_gap  # tool对齐分
             
             final_text = "" if unfinished else (answer.split('</tool_call>')[-1] if '</tool_call>' in answer else answer)
+            # 命中率分母是原始 gt 长度，分子是命中集合大小。未完成的轨迹用空答案计算。
             verified = validate_gt_in_text(final_text, gt) if gt else set()
             if gt: reward += 2.5 * len(verified) / len(gt)  # GT分
             if unfinished: reward -= 0.5  # 未完成扣分
@@ -312,6 +320,7 @@ def rl_train_epoch(
         for p, r, m, old_lp in zip(prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch):
             ids = p + r
             mask = [0] * len(p) + m
+            # P 个提示词加 R 个回答位置产生 P+R-1 对预测。首个回答由提示末位预测，故仅补 P-1 项。
             old_logps = [0.0] * max(len(p) - 1, 0) + old_lp
             if len(ids) > args.max_total_len:
                 ids = ids[-args.max_total_len:]
@@ -338,6 +347,8 @@ def rl_train_epoch(
         with torch.no_grad():
             ref_per_token_logps = compute_per_token_logps(ref_model, input_ids, input_ids.size(1) - 1, attention_mask=full_mask)
 
+        # 位置 t 的 logit 对应标签 t+1，掩码也右取一位。rollout_single 已将每轮 EOS 和观察置零，
+        # 因此只有仍被标为 1 的 EOS 才会触发下方截断。
         completion_mask = full_response_masks[:, 1:]
         is_eos = (input_ids[:, 1:] == tokenizer.eos_token_id) & completion_mask.bool()
         eos_idx = torch.full((completion_mask.size(0),), completion_mask.size(1) - 1, device=args.device, dtype=torch.long)
@@ -367,22 +378,27 @@ def rl_train_epoch(
                     Logger(f"[DEBUG] gen[{i}][{j}] reward={rewards[idx].item():.4f}")
                     Logger('='*100)
 
+        # [B*G] → [B,G]，用每个提示的均值和总体标准差构造 A，再广播到该轨迹所有生成位置。
         grouped_rewards = rewards.view(-1, args.num_generations)
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)
         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)
         advantages = (rewards - mean_r) / (std_r + 1e-4)
 
+        # d=log(π_ref/π)，KL 惩罚 exp(d)-d-1 在两者相等时为 0。重要性比率 r 用旧采样策略作分母。
         kl_div = ref_per_token_logps - per_token_logps
         per_token_kl = torch.exp(kl_div) - kl_div - 1
         ratio = torch.exp(per_token_logps - old_per_token_logps)
         if args.loss_type == "cispo":
+            # 权重 stopgrad(min(r,c)) 乘 A，梯度仅经显式 log π 和 KL 项回传。
             clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
             per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
         else:
+            # 对每个 token 取 min(r A, clip(r) A)，优势正负决定裁剪限制哪一侧的收益。
             clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
             per_token_loss1 = ratio * advantages.unsqueeze(1)
             per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
             per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+        # 先求每条轨迹有效 token 的平均损失，再仅对非空轨迹平均。全空时保留通向模型的零梯度路径。
         policy_loss = (((per_token_loss * completion_mask).sum(dim=1)[valid_rows] / token_counts[valid_rows].clamp(min=1)).mean()
                        if valid_rows.any() else per_token_loss.sum() * 0.0)
         loss = (policy_loss + aux_loss) / args.accumulation_steps
@@ -396,6 +412,7 @@ def rl_train_epoch(
             pl = loss.item() * args.accumulation_steps
             ar = rewards.mean().item()
             al = token_counts.float().mean().item()
+            # 日志中的 KL 为所有有效位置上 d 的有符号均值，训练时使用上方的非线性惩罚。
             kl = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(token_counts.sum().item(), 1)
             gs = grouped_rewards.std(dim=1, unbiased=False).mean().item()
             am, ast = advantages.mean().item(), advantages.std().item()
@@ -511,6 +528,7 @@ if __name__ == "__main__":
         return {'messages': [b['messages'] for b in batch], 'tools': [b['tools'] for b in batch], 'gt': [b['gt'] for b in batch]}
     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler, collate_fn=collate_fn)
     iters = len(loader_for_count)
+    # 每轮不足一组的尾批也会提交，调度周期按每轮向上取整后的更新次数计算。
     total_optimizer_steps = math.ceil(iters / args.accumulation_steps) * args.epochs
     scheduler = CosineAnnealingLR(optimizer, T_max=total_optimizer_steps, eta_min=args.learning_rate / 10)
 

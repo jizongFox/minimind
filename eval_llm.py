@@ -82,6 +82,7 @@ def main() -> None:
     for prompt in prompt_iter:
         setup_seed(random.randint(0, 31415926))
         if input_mode == 0: print(f'💬: {prompt}')
+        # 历史窗口以消息条数计，常规的一轮问答占两条。0 单独处理，因为 [-0:] 会保留全部。
         conversation = conversation[-args.historys:] if args.historys else []
         conversation.append({"role": "user", "content": prompt})
         if 'pretrain' in args.weight:
@@ -99,6 +100,7 @@ def main() -> None:
             pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
             top_p=args.top_p, temperature=args.temperature, repetition_penalty=1
         )
+        # [1,P+R] 从位置 P 开始解码。吞吐量用新增 ID 数 R 除以含预填充和输出的墙钟秒数。
         response = tokenizer.decode(generated_ids[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
         conversation.append({"role": "assistant", "content": response})
         gen_tokens = len(generated_ids[0]) - len(inputs["input_ids"][0])

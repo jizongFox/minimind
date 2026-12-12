@@ -47,12 +47,15 @@ def train_epoch(epoch: int, loader: 'Iterable[Batch]', iters: int, start_step: i
 
         with autocast_ctx:
             res = model(input_ids, labels=labels)
+            # CE 只平均 assistant 的有效目标，路由统计覆盖全部输入位置。两项一起除以累积步数 K。
+            # 各批等权，尾组不足 K 批时仍按 K 缩放。学习率以执行更新的那一批为准。
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
+            # 先消除混合精度损失缩放，再用全部参数的梯度范数判断是否裁剪。
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
@@ -67,6 +70,7 @@ def train_epoch(epoch: int, loader: 'Iterable[Batch]', iters: int, start_step: i
             current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
             current_logits_loss = current_loss - current_aux_loss
             current_lr = optimizer.param_groups[-1]['lr']
+            # 用本次已处理批次的平均耗时外推剩余分钟数，排除恢复前的步数。
             eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})

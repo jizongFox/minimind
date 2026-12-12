@@ -22,6 +22,7 @@ def convert_torch2transformers_minimind(torch_path: str, transformers_path: str,
     state_dict = torch.load(torch_path, map_location=device)
     lm_model.load_state_dict(state_dict, strict=False)
     lm_model = lm_model.to(dtype)  # 转换模型权重精度
+    # 用张量元素总数统计可训练参数。绑定的嵌入和输出权重共享一个 Parameter，只计一次。
     model_params = sum(p.numel() for p in lm_model.parameters() if p.requires_grad)
     print(f'模型参数: {model_params / 1e6} 百万 = {model_params / 1e9} B (Billion)')
     lm_model.save_pretrained(transformers_path, safe_serialization=False)
@@ -46,6 +47,7 @@ def convert_torch2transformers(torch_path: str, transformers_path: str, dtype: t
     """
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     state_dict = torch.load(torch_path, map_location=device)
+    # 导出采用 D=H//A，要求它与源权重的每头宽度一致。Q 投影宽 A*D，K、V 宽 K*D。
     common_config = {
         "vocab_size": lm_config.vocab_size,
         "hidden_size": lm_config.hidden_size,
@@ -80,6 +82,8 @@ def convert_torch2transformers(torch_path: str, transformers_path: str, dtype: t
             new_sd = {k: v for k, v in state_dict.items() if 'experts.' not in k or 'gate.weight' in k}
             for l in range(lm_config.num_hidden_layers):
                 p = f'model.layers.{l}.mlp.experts'
+                # E 个专家分别有 [I,H] 的 gate 和 up。按专家堆叠后沿输出维拼成 [E,2I,H]，
+                # 前 I 行保留门控分支，后 I 行保留数值分支。down 权重直接堆成 [E,H,I]。
                 new_sd[f'{p}.gate_up_proj'] = torch.cat([torch.stack([state_dict[f'{p}.{e}.gate_proj.weight'] for e in range(lm_config.num_experts)]), torch.stack([state_dict[f'{p}.{e}.up_proj.weight'] for e in range(lm_config.num_experts)])], dim=1)
                 new_sd[f'{p}.down_proj'] = torch.stack([state_dict[f'{p}.{e}.down_proj.weight'] for e in range(lm_config.num_experts)])
             state_dict = new_sd
@@ -104,6 +108,7 @@ def convert_torch2transformers(torch_path: str, transformers_path: str, dtype: t
 
 def convert_transformers2torch(transformers_path: str, torch_path: str) -> None:
     """Write a Transformers checkpoint's state dict as CPU float16 weights."""
+    # 转换逐张量保留原有布局。float16 量化会舍入权重，不能保证与源精度逐位往返。
     model = AutoModelForCausalLM.from_pretrained(transformers_path, trust_remote_code=True)
     torch.save({k: v.cpu().half() for k, v in model.state_dict().items()}, torch_path)
     print(f"模型已保存为 PyTorch 格式: {torch_path}")
@@ -115,6 +120,7 @@ def convert_merge_base_lora(base_torch_path: str, lora_path: str, merged_torch_p
     lm_model = MiniMindForCausalLM(lm_config).to(device)
     state_dict = torch.load(base_torch_path, map_location=device)
     lm_model.load_state_dict(state_dict, strict=False)
+    # r 必须与检查点中的 A[r,in] 和 B[out,r] 一致，合并后写出的权重尺寸仍为 [out,in]。
     apply_lora(lm_model, rank=lora_rank)
     merge_lora(lm_model, lora_path, merged_torch_path)
     print(f"LoRA 已合并并保存为基模结构 PyTorch 格式: {merged_torch_path}")

@@ -43,6 +43,8 @@ def compute_per_token_logps(
         return input_ids.new_empty((input_ids.size(0), 0), dtype=torch.float32)
     unwrapped = model.module if isinstance(model, DistributedDataParallel) else model
     input_ids = input_ids.detach().clone() if input_ids.is_inference() else input_ids
+    # 序列长度 S，保留 R=n_keep 个目标。取末 R+1 个位置再丢掉最后一项，
+    # 使第 S-R-1+j 个 logit 预测第 S-R+j 个 ID，输出从 [B,R,V] 约简到 [B,R]。
     logits = unwrapped(input_ids, attention_mask=attention_mask, logits_to_keep=n_keep + 1).logits[:, :-1, :]
     per_token_logps = []
     for logits_row, ids_row in zip(logits, input_ids[:, -n_keep:]):
@@ -72,6 +74,12 @@ class RolloutResult:
 
 # ===== Rollout 引擎抽象基类 =====
 class RolloutEngine(ABC):
+    """Expand B prompts into B*G samples in prompt-major order.
+
+    For each row i, prompt_lens[i] + j locates completion token j in output_ids.
+    Its predictive logit occurs one position earlier. Use completion_mask to
+    exclude backend padding before applying task-specific EOS rules.
+    """
     tokenizer = None
     
     @abstractmethod
@@ -90,6 +98,11 @@ class RolloutEngine(ABC):
 
 # ===== PyTorch 原生推理引擎 =====
 class TorchRolloutEngine(RolloutEngine):
+    """Sample with the local decoder, then score the sampled IDs in a second pass.
+
+    Stored log-probabilities use raw model logits. Temperature and top-k/top-p
+    used during generation are not reapplied when computing these scores.
+    """
     def __init__(self, policy_model: torch.nn.Module, tokenizer: 'PreTrainedTokenizerBase', device: str = "cuda", autocast_ctx: 'AbstractContextManager | None' = None) -> None:
         """Store the local policy, tokenizer, nominal device, and optional autocast context."""
         self.policy_model = policy_model
@@ -106,6 +119,7 @@ class TorchRolloutEngine(RolloutEngine):
         model = self.policy_model.module if isinstance(self.policy_model, DistributedDataParallel) else self.policy_model
         ctx = self.autocast_ctx if self.autocast_ctx else nullcontext()
         with torch.no_grad(), ctx:
+            # repeat_interleave 将同一提示的 G 行放在一起。左填充占用位置，故各行起点都是 P。
             output_ids = model.generate(
                 input_ids=prompt_ids.repeat_interleave(num_generations, dim=0),
                 attention_mask=attention_mask.repeat_interleave(num_generations, dim=0),
@@ -132,6 +146,11 @@ class TorchRolloutEngine(RolloutEngine):
 
 # ===== SGLang HTTP API 推理引擎 =====
 class SGLangRolloutEngine(RolloutEngine):
+    """Pack remote completions after each unpadded prompt, then right-pad rows.
+
+    The full width is max_i(P_i) + max(1, max_i(R_i)). A separate completion
+    grid starts at column zero for every row and stores server log-probs.
+    """
     def __init__(self, base_url: str, model_path: str, shared_ckpt_path: str = "./sglang_ckpt", timeout: int = 120) -> None:
         """Configure the server, load its tokenizer, and record the timeout in seconds."""
         self.base_url = base_url.rstrip('/')
@@ -187,6 +206,7 @@ class SGLangRolloutEngine(RolloutEngine):
                 elif isinstance(item, (int, float)):
                     logprobs.append(item)
             
+            # 按右端对齐分数与 token。前缀补的 0 是缺失值占位，completion_mask 仅按 ID 数构造。
             if len(logprobs) < len(completion_ids):
                 logprobs = [0.0] * (len(completion_ids) - len(logprobs)) + logprobs
             elif len(logprobs) > len(completion_ids):
@@ -204,6 +224,7 @@ class SGLangRolloutEngine(RolloutEngine):
         
         def pad_to_tensor(seqs: list[list[int]] | list[list[float]], max_len: int, pad_val: int | float = 0) -> 'Num[Tensor, "rows padded_seq"]':
             """Right-pad ragged rows to (len(seqs), max_len) on the prompt device."""
+            # 第 i 行右补 max_len-len(s_i) 项。ID 用 pad_id，log p 用 0，是否有效由独立掩码决定。
             return torch.tensor([s + [pad_val] * (max_len - len(s)) for s in seqs], device=device)
         
         pad_id = self.tokenizer.pad_token_id

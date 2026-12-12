@@ -32,7 +32,8 @@ TOOLS = [
     {"type": "function", "function": {"name": "translate_text", "description": "将文本翻译成目标语言", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "要翻译的文本"}, "target_language": {"type": "string", "description": "目标语言，如english、chinese、japanese、french"}}, "required": ["text", "target_language"]}}},
 ]
 
-# Every callback consumes a tool argument dictionary and returns a mock result dictionary.
+# 模拟换算固定使用 km 到 miles 的系数 0.621371，保留两位小数。单位字符串仅供展示。
+# text_length 分别按 Unicode 码点和空白分隔的片段计数，random_number 包含区间两端。
 MOCK_RESULTS = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
     "get_current_time": lambda args: {"datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "timezone": args.get("timezone", "Asia/Shanghai")},
@@ -141,6 +142,7 @@ def generate(
         pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
         top_p=args.top_p, temperature=args.temperature
     )
+    # 生成长度 R = 输出总长度 - 输入长度。速度按原始 ID 数除以墙钟秒数，包含预填充和流式输出时间。
     response = tokenizer.decode(generated_ids[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
     gen_tokens = len(generated_ids[0]) - len(inputs["input_ids"][0])
     print(f'\n[Speed]: {gen_tokens / (time.time() - st):.2f} tokens/s') if args.show_speed else print()

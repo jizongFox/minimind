@@ -30,7 +30,7 @@ def pre_processing_chat(conversations: list[dict[str, Any]], add_system_ratio: f
         "You are a knowledgeable AI. Try your best to provide accurate information.",
         "You are minimind, a small but useful language model."
     ]
-    # 概率性添加system
+    # 仅对无工具且首条不是 system 的对话抽样。每个候选提示被加入的概率为 add_system_ratio / 10。
     if conversations[0].get('role') != 'system':
         if random.random() < add_system_ratio:
             return [{'role': 'system', 'content': random.choice(SYSTEM_PROMPTS)}] + conversations
@@ -38,7 +38,7 @@ def pre_processing_chat(conversations: list[dict[str, Any]], add_system_ratio: f
 
 def post_processing_chat(prompt_content: str, empty_think_ratio: float = 0.2, remove_empty_think: bool | None = None) -> str:
     """Remove exact empty think blocks by override or retain them with the given probability."""
-    # 以80%概率移除空思考标签
+    # 未指定覆盖值时，整条文本共享一次随机决定，默认约 80% 的概率移除全部空标记。
     if '<think>\n\n</think>\n\n' in prompt_content:
         if remove_empty_think is None:
             remove_empty_think = random.random() > empty_think_ratio
@@ -47,6 +47,10 @@ def post_processing_chat(prompt_content: str, empty_think_ratio: float = 0.2, re
     return prompt_content
 
 class PretrainDataset(Dataset):
+    """Pack each text into L=max_length positions for next-token prediction.
+
+    After collation the model shifts [B,L] labels once to score L-1 targets.
+    """
     def __init__(self, data_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 512) -> None:
         """Load JSON text rows and reserve two positions for BOS and EOS."""
         super().__init__()
@@ -61,6 +65,7 @@ class PretrainDataset(Dataset):
     def __getitem__(self, index: int) -> 'tuple[Int64[Tensor, "seq"], Int64[Tensor, "seq"]]':
         """Return CPU IDs and unshifted labels, both (max_length,), with pad IDs masked to -100 in labels."""
         sample = self.samples[index]
+        # 正文 n ≤ L-2，右侧补 L-n-2 个位置。按 ID 屏蔽标签，要求 pad 与要监督的 EOS 可区分。
         tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 2, truncation=True).input_ids
         tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
         input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
@@ -71,6 +76,11 @@ class PretrainDataset(Dataset):
 
 
 class SFTDataset(Dataset):
+    """Supervise assistant spans in fixed-length token rows.
+
+    The model sees the conversation prefix even where labels are -100.
+    The ignored targets contribute no direct cross-entropy term.
+    """
     def __init__(self, jsonl_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 1024) -> None:
         """Load chat rows and tokenize the assistant start and end delimiters."""
         super().__init__()
@@ -119,6 +129,7 @@ class SFTDataset(Dataset):
                     if input_ids[end:end + len(self.eos_id)] == self.eos_id:
                         break
                     end += 1
+                # 监督半开区间 [开头标记之后, 结束标记之后)，多 token 的结束标记也属于目标。
                 for j in range(start, min(end + len(self.eos_id), self.max_length)):
                     labels[j] = input_ids[j]
                 i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
@@ -134,6 +145,7 @@ class SFTDataset(Dataset):
         prompt = post_processing_chat(prompt)
         input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
         input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
+        # 截断和右填充先固定长度，再扫描整行。labels[t] 在模型内部与位置 t-1 的预测配对。
         labels = self.generate_labels(input_ids)
         # # === 调试打印 ===
         # print(f"\n--- Sample {index} ---")
@@ -144,6 +156,11 @@ class SFTDataset(Dataset):
 
 
 class DPODataset(Dataset):
+    """Pair chosen and rejected answers with separate next-token masks.
+
+    Each side yields L-1 likelihood terms from L tokens. Masked positions
+    retain valid target IDs so the trainer can gather before masking.
+    """
     def __init__(self, file_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 4096) -> None:
         """Load chosen/rejected chat pairs and cache assistant delimiter IDs."""
         super().__init__()
@@ -189,6 +206,7 @@ class DPODataset(Dataset):
 
         rejected_input_ids = rejected_encoding['input_ids']
         rejected_loss_mask = self.generate_loss_mask(rejected_input_ids)
+        # 每侧 x[t]=id[t]，y[t]=id[t+1]，mask[t] 标记 y[t] 是否计分。训练器直接对齐这三列。
         x_chosen = torch.tensor(chosen_input_ids[:-1], dtype=torch.long)
         y_chosen = torch.tensor(chosen_input_ids[1:], dtype=torch.long)
         mask_chosen = torch.tensor(chosen_loss_mask[1:], dtype=torch.long)
@@ -218,6 +236,7 @@ class DPODataset(Dataset):
                         break
                     end += 1
                 for j in range(start, min(end + len(self.eos_id), self.max_length)):
+                    # 记录未移位的目标位置，包括结束标记。截断时最远到 max_length-1。
                     loss_mask[j] = 1
                 i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
             else:
@@ -226,6 +245,7 @@ class DPODataset(Dataset):
 
 
 class RLAIFDataset(Dataset):
+    """Sample a generation prefix per example and defer length control to rollout."""
     def __init__(self, jsonl_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 1024, thinking_ratio: float = 0.5) -> None:
         """Load RL chats and store the probability of opening a thinking block."""
         super().__init__()
@@ -243,6 +263,7 @@ class RLAIFDataset(Dataset):
     def create_chat_prompt(self, conversations: list[dict[str, Any]]) -> str:
         """Drop the final message and render the history with a generation prefix."""
         conversations = pre_processing_chat(conversations)
+        # 每次取样独立抽取一个模板开关。同一提示的多次生成共享此处选定的模式。
         use_thinking = random.random() < self.thinking_ratio
         return self.tokenizer.apply_chat_template(
             conversations[:-1],
@@ -261,6 +282,10 @@ class RLAIFDataset(Dataset):
         }
 
 class AgentRLDataset(Dataset):
+    """Keep one ragged history, tool list and ground-truth collection per prompt.
+
+    The trainer expands each sample to a group of trajectories before padding.
+    """
     def __init__(self, jsonl_path: str, tokenizer: 'PreTrainedTokenizerBase', max_length: int = 1024) -> None:
         """Load agent JSONL rows into memory and retain tokenizer and length settings."""
         super().__init__()
