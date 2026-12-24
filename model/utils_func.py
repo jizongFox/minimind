@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Annotated
-
+from typing import Optional
+from jaxtyping import Float, Shaped
 import torch
 from torch import Tensor
 

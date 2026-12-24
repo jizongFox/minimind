@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import math
+from typing import Optional, TYPE_CHECKING
+
+import torch
+from jaxtyping import Float, Int
+from torch import nn, Tensor
+from torch.nn import functional as F
+
+from .utils_func import apply_rotary_pos_emb, repeat_kv
+
+if TYPE_CHECKING:
+    # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
+    PastKeyValue = tuple[Float[Tensor, "batch past kv_heads head_dim"], Float[Tensor, "batch past kv_heads head_dim"]]
+    PresentKeyValue = tuple[
+        Float[Tensor, "batch total kv_heads head_dim"], Float[Tensor, "batch total kv_heads head_dim"]]
+
+
+class RMSNorm(torch.nn.Module):
+    """RMSNorm：只按均方根缩放，不减均值、无偏置。
+
+        y = w ⊙ x / sqrt(mean_d(x_d²) + ε)
+
+    在最后一维上归一化；w 是可学习缩放，形状 [dim]，初值全 1。
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        """
+        Args:
+            dim: 归一化的最后一维大小。
+            eps: 开方前加到均方上的 ε；模型内实际传入 config.rms_norm_eps（默认 1e-6）。
+        """
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def norm(self, x: Float[Tensor, "*batch dim"]) -> Float[Tensor, "*batch dim"]:
+        """返回 x / sqrt(mean(x², 最后一维) + ε)，不含缩放 w；形状与 dtype 同输入。"""
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+    def forward(self, x: Float[Tensor, "*batch dim"]) -> Float[Tensor, "*batch dim"]:
+        """
+        Args:
+            x: [..., dim]。
+
+        Returns:
+            [..., dim]，dtype 同 x。归一化在 float32 中计算，乘以 w 后再转回 x 的 dtype。
+        """
+        return (self.weight * self.norm(x.float())).type_as(x)
+
+
+class Attention(nn.Module):
+    """因果多头自注意力（GQA + QK-Norm + RoPE + KV 缓存）。
+
+        q ∈ [B, T, h, d]，k、v ∈ [B, T, h_kv, d]
+        q, k ← RoPE(RMSNorm(q)), RoPE(RMSNorm(k))
+        out = o_proj(concat_heads(softmax(q kᵀ / √d + 掩码) v))
+
+    权重: q_proj [H → h·d]、k_proj / v_proj [H → h_kv·d]、o_proj [h·d → H]（均无偏置），
+    以及 q_norm / k_norm 的缩放 [d]。
+    """
+
+    def __init__(
+            self,
+            *,
+            hidden_size: int,
+            num_attention_heads: int,
+            num_key_value_heads: Optional[int],
+            head_dim: int,
+            rms_norm_eps: float,
+            dropout: float,
+            flash_attn: bool,
+    ) -> None:
+        """
+        Args:
+            hidden_size: 输入和输出维度 H。
+            num_attention_heads: 查询头数 h。
+            num_key_value_heads: KV 头数 h_kv；None 时取 h。h 必须能被 h_kv 整除
+                （每个 KV 头服务 n_rep = h // h_kv 个查询头）。
+            head_dim: 每个头的维度 d。
+            rms_norm_eps: q_norm / k_norm 的 ε。
+            dropout: 注意力权重和输出的 dropout 概率。
+            flash_attn: 是否允许走 scaled_dot_product_attention 快速路径。
+        """
+        super().__init__()
+        self.num_key_value_heads = num_attention_heads if num_key_value_heads is None else num_key_value_heads
+        self.n_local_heads = num_attention_heads
+        self.n_local_kv_heads = self.num_key_value_heads
+        self.n_rep = self.n_local_heads // self.n_local_kv_heads
+        self.head_dim = head_dim
+        self.is_causal = True
+        self.q_proj = nn.Linear(hidden_size, num_attention_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(num_attention_heads * self.head_dim, hidden_size, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.attn_dropout = nn.Dropout(dropout)
+        self.resid_dropout = nn.Dropout(dropout)
+        self.dropout = dropout
+        # 是否允许走 PyTorch 的 scaled_dot_product_attention 快速路径
+        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and flash_attn
+
+    def forward(self, x: Float[Tensor, "batch seq hidden"],
+                position_embeddings: tuple[Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]],
+                past_key_value: Optional[PastKeyValue] = None, use_cache: bool = False,
+                attention_mask: Optional[Int[Tensor, "batch total"]] = None, ) -> tuple[
+        Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
+        """
+        Args:
+            x: [B, T, H]，本次要计算的位置（用缓存逐 token 生成时 T = 1）。
+            position_embeddings: (cos, sin)，各 [T, d]，对应绝对位置 P..P+T-1。
+            past_key_value: (k, v)，各 [B, P, h_kv, d]；k 已做过 QK-Norm 与 RoPE。
+            use_cache: True 时返回拼接后的 (k, v) 供下一步使用。
+            attention_mask: [B, L]（L = P + T），1 = 有效，0 = padding；整数或布尔。
+
+        Returns:
+            (output, present)：output 为 [B, T, H]；present 是各 [B, L, h_kv, d] 的 (k, v)
+            （复制 KV 头之前），use_cache=False 时为 None。
+        """
+        bsz, seq_len, _ = x.shape
+        xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)  # [B, T, h·d]，[B, T, h_kv·d] ×2
+        xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
+        xk = xk.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xv = xv.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xq, xk = self.q_norm(xq), self.k_norm(xk)  # QK-Norm：逐头对长度 d 的向量归一化
+        cos, sin = position_embeddings
+        xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+        # 沿时间维拼接缓存: k、v → [B, L, h_kv, d]。缓存里的 k 已归一化并旋转过，这里不再处理
+        if past_key_value is not None:
+            xk = torch.cat([past_key_value[0], xk], dim=1)
+            xv = torch.cat([past_key_value[1], xv], dim=1)
+        past_kv = (xk, xv) if use_cache else None
+        # 换成 [B, 头, 时间, d]；k、v 先把 h_kv 个头复制成 h 个
+        xq, xk, xv = (xq.transpose(1, 2), repeat_kv(xk, self.n_rep).transpose(1, 2),
+                      repeat_kv(xv, self.n_rep).transpose(1, 2))
+        # 快速路径条件：无缓存（L = T，因果掩码是方阵）、T > 1、且没有任何被屏蔽的 token
+        if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (
+                attention_mask is None or torch.all(attention_mask == 1)):
+            output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=self.dropout if self.training else 0.0,
+                                                    is_causal=self.is_causal)
+        else:
+            # scores = q kᵀ / √d: [B, h, T, L]，float32
+            scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
+            # 因果掩码只需加在最后 T 列（本次位置之间）：严格上三角置 -inf；前 P 列是过去，全部可见
+            if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"),
+                                                                        device=scores.device).triu(1)
+            # padding 掩码 [B, L] → [B, 1, 1, L]，屏蔽处加 -1e9。可见列全被屏蔽的查询（左侧 padding 位置）
+            # 会退化为均匀权重而不是 NaN，其输出应由下游的 mask 丢弃
+            if attention_mask is not None: scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(
+                2)) * -1e9
+            output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv  # [B, h, T, d]
+        output = output.transpose(1, 2).reshape(bsz, seq_len, -1)  # 拼接各头: [B, T, h·d]
+        output = self.resid_dropout(self.o_proj(output))  # [B, T, H]
+        return output, past_kv

@@ -17,7 +17,7 @@ from model.model_lora import apply_lora, merge_lora
 warnings.filterwarnings('ignore', category=UserWarning)
 
 def convert_torch2transformers_minimind(torch_path: str, transformers_path: str, dtype: torch.dtype = torch.float16) -> None:
-    """导出为带自定义代码（trust_remote_code）的 transformers 目录，model_minimind.py 会被一起复制。
+    """导出为带自定义代码（trust_remote_code）的 transformers 目录，model_minimind.py 及其相对导入的 utils_*.py 会被一起复制。
 
     权重以 strict=False 载入后整体转为 dtype。依赖全局 lm_config。
     """
