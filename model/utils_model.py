@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, TYPE_CHECKING
+from typing import Optional, Protocol, TYPE_CHECKING
 
 import torch
 from jaxtyping import Float, Int
@@ -20,6 +20,22 @@ if TYPE_CHECKING:
         Float[Tensor, "batch total kv_heads head_dim"],
         Float[Tensor, "batch total kv_heads head_dim"],
     ]
+
+    class CausalSDPA(Protocol):
+        """F.scaled_dot_product_attention 在本模块中的形状约定（无缓存，query 与 key 长度相同）。
+
+        输出是 A v，A = softmax(q kᵀ / √d + 因果掩码) 为 [B, h, T, T]；输出 dtype 同 q。
+        """
+
+        def __call__(
+            self,
+            query: Float[Tensor, "batch heads seq head_dim"],
+            key: Float[Tensor, "batch heads seq head_dim"],
+            value: Float[Tensor, "batch heads seq head_dim"],
+            *,
+            dropout_p: float,
+            is_causal: bool,
+        ) -> Float[Tensor, "batch heads seq head_dim"]: ...
 
 
 class RMSNorm(torch.nn.Module):
@@ -171,7 +187,9 @@ class Attention(nn.Module):
             and (not self.is_causal or past_key_value is None)
             and (attention_mask is None or torch.all(attention_mask == 1))
         ):
-            output = F.scaled_dot_product_attention(
+            # 有缓存时不能走这里：is_causal 按左上角对齐掩码，T = 1 的查询只会看到第 0 个 key
+            sdpa: CausalSDPA = F.scaled_dot_product_attention
+            output = sdpa(
                 xq,
                 xk,
                 xv,
