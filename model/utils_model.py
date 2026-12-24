@@ -11,6 +11,11 @@ from torch.nn import functional as F
 from .utils_func import apply_rotary_pos_emb, precompute_freqs_cis, repeat_kv
 
 if TYPE_CHECKING:
+    # RoPE 的 (cos, sin)，各 [seq, head_dim]
+    PositionEmbeddings = tuple[
+        Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]
+    ]
+
     # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
     PastKeyValue = tuple[
         Float[Tensor, "batch past kv_heads head_dim"],
@@ -111,9 +116,7 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
-    def forward(
-        self, start_pos: int, seq_length: int
-    ) -> tuple[Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]]:
+    def forward(self, start_pos: int, seq_length: int) -> PositionEmbeddings:
         """取绝对位置 start_pos..start_pos+seq_length-1 对应的 cos / sin 行。
 
         Args:
@@ -152,7 +155,7 @@ class Attention(nn.Module):
         *,
         hidden_size: int,
         num_attention_heads: int,
-        num_key_value_heads: Optional[int],
+        num_key_value_heads: int,
         head_dim: int,
         rms_norm_eps: float,
         dropout: float,
@@ -162,7 +165,7 @@ class Attention(nn.Module):
         Args:
             hidden_size: 输入和输出维度 H。
             num_attention_heads: 查询头数 h。
-            num_key_value_heads: KV 头数 h_kv；None 时取 h。h 必须能被 h_kv 整除
+            num_key_value_heads: KV 头数 h_kv。h 必须能被 h_kv 整除
                 （每个 KV 头服务 n_rep = h // h_kv 个查询头）。
             head_dim: 每个头的维度 d。
             rms_norm_eps: q_norm / k_norm 的 ε。
@@ -170,9 +173,7 @@ class Attention(nn.Module):
             flash_attn: 是否允许走 scaled_dot_product_attention 快速路径。
         """
         super().__init__()
-        self.num_key_value_heads = (
-            num_attention_heads if num_key_value_heads is None else num_key_value_heads
-        )
+        self.num_key_value_heads = num_key_value_heads
         self.n_local_heads = num_attention_heads
         self.n_local_kv_heads = self.num_key_value_heads
         self.n_rep = self.n_local_heads // self.n_local_kv_heads
@@ -203,9 +204,7 @@ class Attention(nn.Module):
     def forward(
         self,
         x: Float[Tensor, "batch seq hidden"],
-        position_embeddings: tuple[
-            Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]
-        ],
+        position_embeddings: PositionEmbeddings,
         past_key_value: Optional[PastKeyValue] = None,
         use_cache: bool = False,
         attention_mask: Optional[Int[Tensor, "batch total"]] = None,

@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from transformers.cache_utils import Cache
     from transformers.generation.streamers import BaseStreamer
 
+    from .utils_model import PositionEmbeddings
+
     # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
     PastKeyValue = tuple[
         Float[Tensor, "batch past kv_heads head_dim"],
@@ -85,9 +87,11 @@ class MiniMindConfig(PretrainedConfig):
         self.eos_token_id = cast(int, kwargs.get("eos_token_id", 2))
         self.flash_attn = cast(bool, kwargs.get("flash_attn", True))
         self.num_attention_heads = cast(int, kwargs.get("num_attention_heads", 8))
-        self.num_key_value_heads = cast(
-            Optional[int], kwargs.get("num_key_value_heads", 4)
-        )
+        # 显式传 None（或 config.json 里的 null）表示与查询头数相同，即普通多头注意力
+        num_key_value_heads = kwargs.get("num_key_value_heads", 4)
+        if num_key_value_heads is None:
+            num_key_value_heads = self.num_attention_heads
+        self.num_key_value_heads = cast(int, num_key_value_heads)
         self.head_dim = cast(
             int, kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
         )
@@ -289,9 +293,7 @@ class MiniMindBlock(nn.Module):
     def forward(
         self,
         hidden_states: Float[Tensor, "batch seq hidden"],
-        position_embeddings: tuple[
-            Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]
-        ],
+        position_embeddings: PositionEmbeddings,
         past_key_value: Optional[PastKeyValue] = None,
         use_cache: bool = False,
         attention_mask: Optional[Int[Tensor, "batch total"]] = None,
