@@ -8,7 +8,7 @@ from jaxtyping import Float, Int
 from torch import nn, Tensor
 from torch.nn import functional as F
 
-from .utils_func import apply_rotary_pos_emb, repeat_kv
+from .utils_func import apply_rotary_pos_emb, precompute_freqs_cis, repeat_kv
 
 if TYPE_CHECKING:
     # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
@@ -69,6 +69,67 @@ class RMSNorm(torch.nn.Module):
             [..., dim]，dtype 同 x。归一化在 float32 中计算，乘以 w 后再转回 x 的 dtype。
         """
         return (self.weight * self.norm(x.float())).type_as(x)
+
+
+class RotaryEmbedding(nn.Module):
+    """RoPE（旋转位置编码）的 cos / sin 表管理模块。
+
+    内部持有两张形状均为 [max_position_embeddings, dim] 的 float32 非持久 buffer
+    freqs_cos、freqs_sin（persistent=False，不写入 state_dict）。forward 按绝对位置
+    切片返回 [seq_length, dim] 的 cos / sin，供 Attention 对 q、k 施加旋转。
+    """
+
+    def __init__(
+        self,
+        *,
+        dim: int,
+        max_position_embeddings: int,
+        rope_base: float = 1e6,
+        rope_scaling: Optional[dict] = None,
+    ) -> None:
+        """
+        Args:
+            dim: 每个注意力头的维度 d，应为偶数。
+            max_position_embeddings: 最大位置数（表的行数）。
+            rope_base: RoPE 频率基数 θ_i = rope_base^(-2i/d)。
+            rope_scaling: None 为标准 RoPE；否则为 YaRN 式缩放参数字典，
+                含义见 precompute_freqs_cis。
+        """
+        super().__init__()
+        # 建表参数只存一份，forward 里重算时复用
+        self._table_args = dict(
+            dim=dim,
+            end=max_position_embeddings,
+            rope_base=rope_base,
+            rope_scaling=rope_scaling,
+        )
+        freqs_cos, freqs_sin = precompute_freqs_cis(**self._table_args)
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+
+    def forward(
+        self, start_pos: int, seq_length: int
+    ) -> tuple[Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]]:
+        """取绝对位置 start_pos..start_pos+seq_length-1 对应的 cos / sin 行。
+
+        Args:
+            start_pos: 起始绝对位置 P（通常等于 KV 缓存已有长度）。
+            seq_length: 本次序列长度 T。
+
+        Returns:
+            (freqs_cos, freqs_sin)，各 [T, d]，float32，与模块的 buffer 同设备，
+            对应绝对位置 P..P+T-1；调用方需保证 P + T ≤ max_position_embeddings。
+        """
+        if self.freqs_cos[0, 0] == 0:
+            # meta-device 初始化（transformers>=5.x）会让非持久 buffer 变成全零，
+            # 此时 buffer 已在目标设备上，重算后放回原设备
+            freqs_cos, freqs_sin = precompute_freqs_cis(**self._table_args)
+            self.freqs_cos = freqs_cos.to(self.freqs_cos.device)
+            self.freqs_sin = freqs_sin.to(self.freqs_sin.device)
+        return (
+            self.freqs_cos[start_pos : start_pos + seq_length],
+            self.freqs_sin[start_pos : start_pos + seq_length],
+        )
 
 
 class Attention(nn.Module):
@@ -180,6 +241,7 @@ class Attention(nn.Module):
             repeat_kv(xk, self.n_rep).transpose(1, 2),
             repeat_kv(xv, self.n_rep).transpose(1, 2),
         )
+        # xq: b, h, T, d
         # 快速路径条件：无缓存（L = T，因果掩码是方阵）、T > 1、且没有任何被屏蔽的 token
         if (
             self.flash

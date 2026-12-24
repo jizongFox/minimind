@@ -7,6 +7,7 @@
 
 本文件会被 convert_model.py 连同相对导入的 utils_func.py、utils_model.py 一起导出给 ``trust_remote_code=True`` 使用。
 这两个文件须与本文件同目录：transformers 导出时不支持子包形式的相对导入。
+本文件还必须直接 import 每一个这样的文件：保存时会递归复制依赖，但加载时只复制本文件直接导入的。
 它们直接导入 jaxtyping，因此使用导出模型的环境必须安装 jaxtyping。
 注解全部延迟求值（PEP 563）。形状注解仅作说明和静态阅读用，运行时不检查。
 """
@@ -21,8 +22,9 @@ from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from jaxtyping import Float, Int
 
-from .utils_func import precompute_freqs_cis
-from .utils_model import RMSNorm, Attention
+# 未直接使用，但必须保留：导出的模型加载时只复制本文件直接导入的依赖（见模块说明）
+from .utils_func import precompute_freqs_cis  # noqa: F401
+from .utils_model import RMSNorm, Attention, RotaryEmbedding
 
 if TYPE_CHECKING:
     from transformers.cache_utils import Cache
@@ -301,7 +303,8 @@ class MiniMindBlock(nn.Module):
 class MiniMindModel(nn.Module):
     """不含输出头的主干：词嵌入 → N × MiniMindBlock → RMSNorm。
 
-    RoPE 的 cos / sin 表是非持久 buffer（不写入 state_dict），形状 [max_position_embeddings, d]。
+    RoPE 的 cos / sin 表由 self.rotary_emb（RotaryEmbedding）持有，是非持久 buffer
+    （不写入 state_dict），形状 [max_position_embeddings, d]。
     """
 
     def __init__(self, config: MiniMindConfig) -> None:
@@ -318,14 +321,12 @@ class MiniMindModel(nn.Module):
             [MiniMindBlock(l, config) for l in range(self.num_hidden_layers)]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        freqs_cos, freqs_sin = precompute_freqs_cis(
+        self.rotary_emb = RotaryEmbedding(
             dim=config.head_dim,
-            end=config.max_position_embeddings,
+            max_position_embeddings=config.max_position_embeddings,
             rope_base=config.rope_theta,
             rope_scaling=config.rope_scaling,
         )
-        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
-        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
     def forward(
         self,
@@ -362,22 +363,8 @@ class MiniMindModel(nn.Module):
             past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
         )  # P
         hidden_states = self.dropout(self.embed_tokens(input_ids))  # [B, T, H]
-        # Recompute RoPE buffers lost during meta-device init (transformers>=5.x)
-        if self.freqs_cos[0, 0] == 0:
-            freqs_cos, freqs_sin = precompute_freqs_cis(
-                dim=self.config.head_dim,
-                end=self.config.max_position_embeddings,
-                rope_base=self.config.rope_theta,
-                rope_scaling=self.config.rope_scaling,
-            )
-            self.freqs_cos, self.freqs_sin = freqs_cos.to(
-                hidden_states.device
-            ), freqs_sin.to(hidden_states.device)
         # 绝对位置 P..P+T-1 对应的行，各 [T, d]；要求 P + T ≤ max_position_embeddings
-        position_embeddings = (
-            self.freqs_cos[start_pos : start_pos + seq_length],
-            self.freqs_sin[start_pos : start_pos + seq_length],
-        )
+        position_embeddings = self.rotary_emb(start_pos, seq_length)
         presents = []
         for layer, past_key_value in zip(self.layers, past_key_values):
             hidden_states, present = layer(
