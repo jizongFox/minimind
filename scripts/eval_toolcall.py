@@ -1,3 +1,7 @@
+"""工具调用评测（在 scripts/ 目录运行）：本地模型或 OpenAI 兼容接口。
+
+模型发起 tool_call → 用模拟实现执行 → 结果回填 → 继续生成，直到不再调用。
+"""
 import os
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -9,7 +13,8 @@ import argparse
 import warnings
 import torch
 from datetime import datetime
-from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
+from typing import Any, Callable, Optional, Union
+from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer, PreTrainedModel, PreTrainedTokenizerBase
 from openai import OpenAI
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval
@@ -26,7 +31,9 @@ TOOLS = [
     {"type": "function", "function": {"name": "translate_text", "description": "将文本翻译成目标语言", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "要翻译的文本"}, "target_language": {"type": "string", "description": "目标语言，如english、chinese、japanese、french"}}, "required": ["text", "target_language"]}}},
 ]
 
-MOCK_RESULTS = {
+# NOTE(review): 模拟实现。unit_converter 不看单位、恒按 km → mile 换算，其他单位会把错误结果回填给模型。
+#              天气、汇率、翻译返回固定值。
+MOCK_RESULTS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
     "get_current_time": lambda args: {"datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "timezone": args.get("timezone", "Asia/Shanghai")},
     "random_number": lambda args: {"result": random.randint(int(args.get("min", 0)), int(args.get("max", 100)))},
@@ -39,7 +46,8 @@ MOCK_RESULTS = {
 
 TOOL_MAP = {t["function"]["name"]: t for t in TOOLS}
 
-def get_tools(names):
+def get_tools(names: list[str]) -> list[dict[str, Any]]:
+    """按名字取工具 schema。"""
     return [TOOL_MAP[n] for n in names]
 
 TEST_CASES = [
@@ -54,7 +62,8 @@ TEST_CASES = [
 ]
 
 
-def init_model(args):
+def init_model(args: argparse.Namespace) -> tuple[PreTrainedModel, PreTrainedTokenizerBase]:
+    """返回放到 args.device、eval 模式的模型与 tokenizer；CUDA 上转 float16。"""
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
         model = MiniMindForCausalLM(MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe)))
@@ -68,7 +77,8 @@ def init_model(args):
     return model.eval().to(args.device), tokenizer
 
 
-def parse_tool_calls(text):
+def parse_tool_calls(text: str) -> list[Any]:
+    """提取 <tool_call> 块里能解析的 JSON。不校验结构，调用方假定是 {"name", "arguments"} 对象。"""
     matches = re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL)
     calls = []
     for m in matches:
@@ -79,7 +89,11 @@ def parse_tool_calls(text):
     return calls
 
 
-def parse_tool_call_from_text(content):
+def parse_tool_call_from_text(content: str) -> Optional[list[dict[str, Any]]]:
+    """服务端没有给出结构化 tool_calls 时，从正文解析成 OpenAI 风格列表。
+
+    arguments 是 JSON 字符串；一个也没有时返回 None。
+    """
     pattern = r'<tool_call>\s*(\{.*?\})\s*</tool_call>'
     matches = re.findall(pattern, content, re.DOTALL)
     if not matches:
@@ -97,7 +111,12 @@ def parse_tool_call_from_text(content):
     return tool_calls if tool_calls else None
 
 
-def execute_tool(call, arguments=None):
+def execute_tool(call: Union[dict[str, Any], str], arguments: Union[str, dict[str, Any], None] = None) -> dict[str, Any]:
+    """执行模拟工具。
+
+    call 是 {"name", "arguments"} 字典时忽略第二个参数；是工具名字符串时参数取 arguments。
+    参数解析失败按 {} 处理；未知工具或执行异常返回 {"error": ...}。
+    """
     name = call.get("name", "") if isinstance(call, dict) else call
     try:
         raw_args = call.get("arguments", {}) if isinstance(call, dict) else arguments
@@ -113,7 +132,8 @@ def execute_tool(call, arguments=None):
         return {"error": f"工具执行失败: {str(e)[:80]}"}
 
 
-def generate(model, tokenizer, messages, tools, args):
+def generate(model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase, messages: list[dict[str, Any]], tools: list[dict[str, Any]], args: argparse.Namespace) -> str:
+    """本地生成一轮（关闭 thinking），返回解码出的新增文本。"""
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
     input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=False)
     inputs = tokenizer(input_text, return_tensors="pt", truncation=True).to(args.device)
@@ -131,7 +151,12 @@ def generate(model, tokenizer, messages, tools, args):
     return response
 
 
-def chat_api(client, messages, tools, args, stream=True):
+def chat_api(client: OpenAI, messages: list[dict[str, Any]], tools: list[dict[str, Any]], args: argparse.Namespace, stream: bool = True) -> tuple[str, Optional[list[Any]]]:
+    """调用 OpenAI 兼容接口一轮。
+
+    Returns:
+        (正文, tool_calls)。tool_calls 的元素在非流式时可能是 SDK 对象，流式或从正文解析时是字典。
+    """
     response = client.chat.completions.create(
         model=args.api_model, messages=messages, tools=tools,
         stream=stream, temperature=args.temperature,
@@ -158,6 +183,7 @@ def chat_api(client, messages, tools, args, stream=True):
             if tool_calls is None:
                 tool_calls = []
             for tc_chunk in delta.tool_calls:
+                # 流式的 tool_call 分片按 index 拼接
                 idx = tc_chunk.index if tc_chunk.index is not None else len(tool_calls)
                 while len(tool_calls) <= idx:
                     tool_calls.append({
@@ -177,7 +203,8 @@ def chat_api(client, messages, tools, args, stream=True):
     return content, tool_calls
 
 
-def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
+def run_case(prompt: str, tools: list[dict[str, Any]], args: argparse.Namespace, model: Optional[PreTrainedModel] = None, tokenizer: Optional[PreTrainedTokenizerBase] = None, client: Optional[OpenAI] = None) -> None:
+    """跑一个用例直到模型不再调用工具（没有轮数上限）。local 后端需要 model / tokenizer，api 后端需要 client。"""
     messages = [{"role": "user", "content": prompt}]
     while True:
         if args.backend == 'local':
@@ -194,6 +221,8 @@ def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
         } for tc in tool_calls] if args.backend == 'api' else tool_calls
         messages.append({"role": "assistant", "content": content} if args.backend == 'local' else {"role": "assistant", "content": content, "tool_calls": [{"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": tc["arguments"]}} for tc in tool_calls]})
         for tc in tool_calls:
+            # NOTE(review): 本地后端不校验解析结果，模型输出的 tool_call 缺 name 或 arguments 时
+            #              会在这里抛 KeyError 中断评测（已实测解析结果缺键）。
             name = tc["name"]
             arguments = tc["arguments"]
             print(f'📞 [Tool Calling]: {name} | args={arguments}')
@@ -202,7 +231,8 @@ def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
             messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)} if args.backend == 'local' else {"role": "tool", "content": json.dumps(result, ensure_ascii=False), "tool_call_id": tc["id"]})
 
 
-def main():
+def main() -> None:
+    """解析参数，跑内置用例或交互输入（空输入退出）。"""
     parser = argparse.ArgumentParser(description="MiniMind ToolCall评测")
     parser.add_argument('--backend', default='local', choices=['local', 'api'], type=str, help="推理后端（local=本地模型，api=OpenAI兼容接口）")
     parser.add_argument('--load_from', default='../model', type=str, help="模型加载路径（model=原生torch权重，其他路径=transformers格式）")

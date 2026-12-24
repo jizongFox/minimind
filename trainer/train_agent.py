@@ -1,3 +1,8 @@
+"""Agent RL：多轮工具调用 rollout + GRPO / CISPO 更新（公式见 train_grpo.py）。
+
+每个样本生成 G 条多轮轨迹:  prompt ids + [模型生成段, 工具观察段, 模型生成段, …]
+只有模型生成段（不含 EOS）的 mask 为 1、参与 loss。请在 trainer/ 目录下运行。
+"""
 import os
 import sys
 
@@ -16,21 +21,25 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 from contextlib import nullcontext
+from typing import Any, Callable, Iterable, Optional
+from jaxtyping import Float
+from torch import Tensor
 from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from torch.optim.lr_scheduler import CosineAnnealingLR
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import AgentRLDataset
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, safe_math_eval, rep_penalty, resolve_dtype
-from trainer.rollout_engine import create_rollout_engine, compute_per_token_logps
+from trainer.rollout_engine import create_rollout_engine, compute_per_token_logps, RolloutEngine
 
 warnings.filterwarnings('ignore')
 
 # ================================ 工具与 Reward = Start ================================
 
 # ======== 工具定义 ========
+# OpenAI function-calling 格式的工具 schema
 TOOLS = [
     {"type": "function", "function": {"name": "calculate_math", "description": "计算数学表达式", "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}},
     {"type": "function", "function": {"name": "unit_converter", "description": "单位换算", "parameters": {"type": "object", "properties": {"value": {"type": "number"}, "from_unit": {"type": "string"}, "to_unit": {"type": "string"}}, "required": ["value", "from_unit", "to_unit"]}}},
@@ -45,10 +54,12 @@ WEATHER_DATA = {"北京": ("28°C", "晴"), "上海": ("15°C", "多云"), "广�
 TIME_DATA = {"Asia/Shanghai": "2025-03-07 14:30:00", "America/New_York": "2025-03-07 01:30:00", "Europe/London": "2025-03-07 06:30:00", "Asia/Tokyo": "2025-03-07 15:30:00", "Europe/Paris": "2025-03-07 07:30:00", "Australia/Sydney": "2025-03-07 17:30:00"}
 EXCHANGE_DATA = {("USD", "CNY"): 7.21, ("EUR", "CNY"): 7.85, ("GBP", "CNY"): 9.12, ("JPY", "CNY"): 0.048, ("USD", "EUR"): 0.92, ("USD", "GBP"): 0.79, ("CNY", "JPY"): 20.83, ("AUD", "CNY"): 4.72}
 TRANSLATE_DATA = {("你好世界", "english"): "Hello World", ("Good morning", "chinese"): "早上好", ("今天天气真好", "english"): "The weather is nice today", ("I love programming", "chinese"): "我喜欢编程", ("机器学习很有趣", "english"): "Machine learning is interesting", ("Happy birthday", "chinese"): "生日快乐"}
+# NOTE(review): 只做乘法换算，摄氏 / 华氏缺少 ±32 偏移（0°C → 0°F，已实测），会影响依赖工具结果的奖励。
 UNIT_DATA = {"km_miles": 0.621371, "miles_km": 1.60934, "kg_pounds": 2.20462, "pounds_kg": 0.453592, "meters_feet": 3.28084, "feet_meters": 0.3048, "celsius_fahrenheit": 1.8, "fahrenheit_celsius": 0.5556}
 
 # ======== 模拟执行 ========
-MOCK_RESULTS = {
+# 工具名 → (arguments 字典 → 结果字典)
+MOCK_RESULTS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
     "unit_converter": lambda args: {"result": round(float(args.get("value", 0)) * UNIT_DATA.get(f"{args.get('from_unit', '').lower()}_{args.get('to_unit', '').lower()}", 1), 4)},
     "get_current_weather": lambda args: (lambda w: {"city": args.get("location"), "temperature": w[0], "humidity": "65%", "condition": w[1]})(WEATHER_DATA.get(args.get("location"), ("22°C", "晴"))),
@@ -58,7 +69,8 @@ MOCK_RESULTS = {
 }
 
 # ======== 参数校验 ========
-CHECK_ARGS = {
+# 工具名 → 参数是否合格（按真值判断，返回值未必是 bool）
+CHECK_ARGS: dict[str, Callable[[dict[str, Any]], object]] = {
     "calculate_math": lambda a: bool(a.get("expression")),
     "unit_converter": lambda a: a.get("value") is not None and a.get("from_unit") and a.get("to_unit"),
     "get_current_weather": lambda a: bool(a.get("location")),
@@ -68,7 +80,11 @@ CHECK_ARGS = {
 }
 
 # ======== 工具调用解析与执行 ========
-def parse_tool_calls(text):
+def parse_tool_calls(text: str) -> list[dict[str, Any]]:
+    """提取 <tool_call>…</tool_call> 里的 JSON 对象；解析失败或不是对象的跳过。
+
+    name 归一为 str，arguments 归一为 dict（字符串会再解析一次，失败为 {}）。
+    """
     calls = []
     for m in re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL):
         try: call = json.loads(m.strip())
@@ -82,7 +98,8 @@ def parse_tool_calls(text):
         calls.append(call)
     return calls
 
-def execute_tool(name, args, valid_names=None):
+def execute_tool(name: str, args: dict[str, Any], valid_names: Optional[set[str]] = None) -> dict[str, Any]:
+    """执行模拟工具；未知工具、本样本未提供、参数不合格或执行异常时返回 {"error": ...}。"""
     fn = MOCK_RESULTS.get(name)
     if not fn: return {"error": f"未知工具: {name}"}
     if valid_names is not None and name not in valid_names: return {"error": f"当前样本未提供工具: {name}"}
@@ -93,7 +110,31 @@ def execute_tool(name, args, valid_names=None):
         return {"error": f"工具执行失败: {str(e)[:80]}"}
 
 # ======== 多轮 Rollout ========
-def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_new_tokens=256, open_thinking=False, device="cuda"):
+def rollout_single(rollout_engine: RolloutEngine, tokenizer: PreTrainedTokenizerBase, messages: list[dict[str, Any]], tools: Optional[list[dict[str, Any]]], max_turns: int = 3, max_new_tokens: int = 256, open_thinking: bool = False, device: str = "cuda") -> tuple[str, str, list[int], list[int], list[int], list[float], list[str], bool]:
+    """单条多轮轨迹：生成 → 解析 tool_call → 执行 → 把观察接到序列后继续生成。
+
+    按 token 拼接：下一轮输入 = prompt_ids + response_ids，已生成的 token 不重新分词。
+
+    Args:
+        rollout_engine: 采样引擎（temperature 固定 0.8）。
+        tokenizer: 带 chat template 的分词器。
+        messages: 会被原地追加 assistant / tool 消息。
+        tools: 本样本可用的工具 schema。
+        max_turns: 最多生成轮数。
+        max_new_tokens: 每轮生成上限。
+        open_thinking: 是否以开启 thinking 的生成前缀采样。
+        device: 输入张量所在设备。
+
+    Returns:
+        (final_output, final_context, prompt_ids, response_ids, response_mask,
+         response_old_logps, turn_outputs, unfinished):
+            final_output: 最后一轮生成文本；
+            final_context: 渲染出的完整文本，只用于调试打印；
+            response_ids / response_mask / response_old_logps 等长: mask = 1 是模型生成的非 EOS token，
+                EOS 和观察 token 为 0（观察 token 的 logp 记 0）；
+            turn_outputs: 各轮生成文本；
+            unfinished: 最后一轮仍在调用工具，没有机会给出最终回答。
+    """
     valid_names = {t['function']['name'] for t in tools} if tools else set()
     all_outputs = []
     prompt_ids = None
@@ -106,6 +147,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
         context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=open_thinking)
         if prompt_ids is None:
             prompt_ids = tokenizer(context, add_special_tokens=False)["input_ids"]
+        # [1, 当前长度]
         input_ids = torch.tensor([prompt_ids + response_ids], device=device)
         rollout_result = rollout_engine.rollout(
             prompt_ids=input_ids,
@@ -114,6 +156,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
             max_new_tokens=max_new_tokens,
             temperature=0.8,
         )
+        # batch = 1: 按 completion_mask 取本轮实际生成的 token
         valid_len = int(rollout_result.completion_mask[0].sum().item())
         new_ids = rollout_result.completion_ids[0, :valid_len].tolist()
         new_logps = rollout_result.per_token_logps[0, :valid_len].tolist()
@@ -122,6 +165,8 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
         new_text = rollout_result.completions[0]
         all_outputs.append(new_text)
         response_ids.extend(new_ids)
+        # NOTE(review): EOS 的 mask 恒为 0，停止行为从不参与 RL 训练（GRPO / PPO 脚本是包含 EOS 的）。
+        #              需确认是否有意为之。
         response_mask.extend([int(t != tokenizer.eos_token_id) for t in new_ids])
         response_old_logps.extend(new_logps)
         final_context = context + new_text
@@ -136,6 +181,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
             result_str = json.dumps(result, ensure_ascii=False)[:2048]  # 防止天文数字撑爆tokenizer
             messages.append({"role": "tool", "content": result_str})
 
+        # 用占位符切出模板在本轮 assistant 内容之后追加的文本（结束符、tool_response、下一个生成前缀），单独分词后接上
         marker = f"<|agent_observation_{id(messages)}_{len(response_ids)}|>"
         assistant_message["content"] += marker
         marked_context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=not unfinished, tools=tools, open_thinking=open_thinking)
@@ -144,10 +190,12 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
         if not found:
             raise RuntimeError("chat template did not preserve the assistant content boundary")
         obs_delta = tokenizer(observation, add_special_tokens=False)["input_ids"]
+        # 生成段已以 EOS 结尾时，去掉观察段开头重复的 EOS
         if new_ids and new_ids[-1] == tokenizer.eos_token_id and obs_delta[:1] == [tokenizer.eos_token_id]:
             obs_delta = obs_delta[1:]
         observe_context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=not unfinished, tools=tools, open_thinking=open_thinking)
         response_ids.extend(obs_delta)
+        # 观察 token 不参与 loss
         response_mask.extend([0] * len(obs_delta))
         response_old_logps.extend([0.0] * len(obs_delta))
         final_context = observe_context
@@ -156,7 +204,12 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
     prompt_ids = prompt_ids or []
     return final_output, final_context, prompt_ids, response_ids, response_mask, response_old_logps, list(all_outputs), unfinished
 
-def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_gen, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda"):
+def rollout_batch(rollout_engine: RolloutEngine, tokenizer: PreTrainedTokenizerBase, messages_batch: list[list[dict[str, Any]]], tools_batch: list[Optional[list[dict[str, Any]]]], num_gen: int, max_turns: int = 3, max_new_tokens: int = 256, thinking_ratio: float = 0.5, device: str = "cuda") -> tuple[list[str], list[str], list[list[int]], list[list[int]], list[list[int]], list[list[float]], list[list[str]], list[bool]]:
+    """逐样本串行生成 num_gen 条轨迹。
+
+    返回 8 个长度 B·num_gen 的列表（按样本分组），依次对应 rollout_single 的返回字段。
+    是否开启 thinking 按样本抽一次，同组轨迹共享。输入 messages 不被修改。
+    """
     all_completions = []
     all_contexts = []
     all_prompt_ids = []
@@ -181,12 +234,43 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
     return all_completions, all_contexts, all_prompt_ids, all_response_ids, all_response_masks, all_response_old_logps, all_turn_outputs, all_unfinished
 
 # ======== Reward 计算 ========
-def validate_gt_in_text(text, gt_list):
+def validate_gt_in_text(text: object, gt_list: Iterable[object]) -> set[object]:
+    """返回 gt_list 中在 text 里命中的元素集合（重复的标准答案只计一次）。
+
+    数值答案: 去掉 text 里的逗号后提取独立数字，绝对误差 < 1e-6 即命中；
+    其他答案: 不区分大小写的子串匹配。
+    """
     text, text_num = str(text), str(text).replace(',', '')
     nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
     return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
 
-def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None):
+def calculate_rewards(prompts: list[str], completions: list[str], gt_batch: list[list[Any]], tools_batch: list[Optional[list[dict[str, Any]]]], num_gen: int, reward_model: Optional[LMForRewardModel] = None, device: str = "cuda", turn_outputs_batch: Optional[list[list[str]]] = None, unfinished_batch: Optional[list[bool]] = None) -> Float[Tensor, " rows"]:
+    """轨迹级奖励，每条截断到 [-3, 3]；completions[i] 属于样本 i // num_gen。
+
+    公共项: -0.5 × Σ_轮 |<tool_call> 个数 - </tool_call> 个数|（只看各轮 </think> 之后的部分）
+    没有任何工具调用（只看最后一轮）:
+        长度 [5, 800] 记 +0.5 否则 -0.5
+        含 </think>: 思考长度 [20, 300] 记 +1.0 否则 -0.5；恰好一个 </think> +0.25 否则 -0.25
+        + reward_model 分数（若提供） - rep_penalty
+    有工具调用（len(gt) 视为应调用次数）:
+        gap = |合法调用数 - len(gt)| + max(0, 总调用数 - 合法调用数)；gap = 0 记 +0.5，否则 -0.5·gap
+        + 2.5 × 命中的 gt 数 / len(gt)   在最后一轮最后一个 </tool_call> 之后匹配；未完成按空回答
+        未完成 -0.5；- rep_penalty
+
+    Args:
+        prompts: 每个样本渲染后的 prompt（给奖励模型抽取历史）。
+        completions: 每条轨迹最后一轮的文本。
+        gt_batch: 每个样本的标准答案列表。
+        tools_batch: 每个样本的工具 schema。
+        num_gen: 每个样本的轨迹数。
+        reward_model: 可选奖励模型。
+        device: 返回张量所在设备。
+        turn_outputs_batch: 每条轨迹各轮文本；None 时只用 completions。
+        unfinished_batch: 每条轨迹是否未完成。
+
+    Returns:
+        [B·num_gen]，float32。
+    """
     rewards = torch.zeros(len(completions), device=device)
     for idx, response in enumerate(completions):
         reward, answer = 0.0, response
@@ -201,6 +285,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
         for turn_answer in turn_answers: tool_calls.extend(parse_tool_calls(turn_answer))  # 解析tool调用
         reward -= 0.5 * sum(abs(turn.count('<tool_call>') - turn.count('</tool_call>')) for turn in turn_answers)  # 标签扣分
         # -------- 无工具调用：格式+reward奖励 --------
+        # NOTE(review): 这个分支完全不看 gt：本该调用工具却直接回答，仍可拿到满分 3.0（已实测）。
         if not tool_calls:
             reward += 0.5 if 5 <= len(response.strip()) <= 800 else -0.5  # 长度分
             if '</think>' in response:
@@ -229,6 +314,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
             reward += 0.5 if tool_gap == 0 else -0.5 * tool_gap  # tool对齐分
             
             final_text = "" if unfinished else (answer.split('</tool_call>')[-1] if '</tool_call>' in answer else answer)
+            # NOTE(review): verified 是集合而分母是 len(gt)，gt 有重复值时拿不到满分（['5','5'] 最多命中一半，已实测）。
             verified = validate_gt_in_text(final_text, gt) if gt else set()
             if gt: reward += 2.5 * len(verified) / len(gt)  # GT分
             if unfinished: reward -= 0.5  # 未完成扣分
@@ -237,7 +323,20 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
     return rewards
 
 # ================================ 工具与 Reward = End ================================
-def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model=None, start_step=0, wandb=None, use_sglang=False):
+def rl_train_epoch(epoch: int, loader: DataLoader, iters: int, rollout_engine: RolloutEngine, ref_model: torch.nn.Module, reward_model: Optional[LMForRewardModel] = None, start_step: int = 0, wandb: Optional[Any] = None, use_sglang: bool = False) -> None:
+    """Agent RL 一个 epoch：多轮采样 → 打包成右侧 padding 张量 → 组内优势 → GRPO / CISPO 更新。
+
+    依赖模块级 model / tokenizer / args / lm_config / autocast_ctx / optimizer / scheduler。
+    张量记号: N = B·G 条轨迹，L = 本批最长轨迹长度（≤ max_total_len）。
+
+    Args:
+        loader: 产出 {'messages': ..., 'tools': ..., 'gt': ...}（见 collate_fn）。
+        iters: 本 epoch 总步数（含续训跳过的步）。
+        ref_model: 冻结的参考模型。
+        start_step: 本 epoch 已完成的步数。
+        wandb: swanlab 模块或 None。
+        use_sglang: 目前未使用。
+    """
     for step, batch in enumerate(loader, start=start_step + 1):
         messages_batch = batch['messages']
         tools_batch = batch['tools']
@@ -249,6 +348,7 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
         prompts = [tokenizer.apply_chat_template(m, tokenize=False, add_generation_prompt=True, tools=t) for m, t in zip(messages_batch, tools_batch)]
         packed_samples = []
         for p, r, m, old_lp in zip(prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch):
+            # old_logps 与 ids[1:] 对齐（prompt 部分填 0）；超过 max_total_len 时保留末尾
             ids = p + r
             mask = [0] * len(p) + m
             old_logps = [0.0] * max(len(p) - 1, 0) + old_lp
@@ -258,6 +358,7 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
                 old_logps = old_logps[-(len(ids) - 1):]
             prompt_len = next((i for i, v in enumerate(mask) if v == 1), len(mask))
             packed_samples.append((ids, mask, prompt_len, old_logps))
+        # 右侧 padding 打包: input_ids / full_response_masks / full_mask 为 [N, L]，old_per_token_logps 为 [N, L-1]
         seq_lens = torch.tensor([len(ids) for ids, _, _, _ in packed_samples], device=args.device)
         max_len = seq_lens.max().item()
         input_ids = torch.tensor([ids + [tokenizer.pad_token_id] * (max_len - len(ids)) for ids, _, _, _ in packed_samples], device=args.device)
@@ -271,13 +372,16 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
         with autocast_ctx:
             res = model(input_ids, attention_mask=full_mask)
             aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
-            logits = res.logits[:, :-1, :]
-            per_token_logps = F.log_softmax(logits, dim=-1).gather(2, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+            logits = res.logits[:, :-1, :]  # [N, L-1, V]
+            per_token_logps = F.log_softmax(logits, dim=-1).gather(2, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)  # [N, L-1]
 
         with torch.no_grad():
             ref_per_token_logps = compute_per_token_logps(ref_model, input_ids, input_ids.size(1) - 1, attention_mask=full_mask)
 
+        # [N, L-1]，与 log π 对齐的 loss 掩码
         completion_mask = full_response_masks[:, 1:]
+        # 按第一个 EOS 截断。rollout_single 已把 EOS 的 mask 置 0，所以当前流程里 is_eos 恒为 False，
+        # EOS 本身也不参与训练
         is_eos = (input_ids[:, 1:] == tokenizer.eos_token_id) & completion_mask.bool()
         eos_idx = torch.full((completion_mask.size(0),), completion_mask.size(1) - 1, device=args.device, dtype=torch.long)
         has_eos = is_eos.any(dim=1)
@@ -306,11 +410,13 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
                     Logger(f"[DEBUG] gen[{i}][{j}] reward={rewards[idx].item():.4f}")
                     Logger('='*100)
 
+        # 组内归一化优势: [N]
         grouped_rewards = rewards.view(-1, args.num_generations)
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)
         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)
         advantages = (rewards - mean_r) / (std_r + 1e-4)
 
+        # 逐 token KL 估计 u - log u - 1（u = π_ref / π_θ）和 cispo / grpo 损失: [N, L-1]
         kl_div = ref_per_token_logps - per_token_logps
         per_token_kl = torch.exp(kl_div) - kl_div - 1
         ratio = torch.exp(per_token_logps - old_per_token_logps)
@@ -322,9 +428,11 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
             per_token_loss1 = ratio * advantages.unsqueeze(1)
             per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
             per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+        # 只在有有效 token 的轨迹上平均；全部无效时取与计算图相连的 0
         policy_loss = (((per_token_loss * completion_mask).sum(dim=1)[valid_rows] / token_counts[valid_rows].clamp(min=1)).mean()
                        if valid_rows.any() else per_token_loss.sum() * 0.0)
         loss = (policy_loss + aux_loss) / args.accumulation_steps
+        # NOTE(review): 没有 GradScaler；--dtype float16 时梯度可能下溢（未实测）。
         loss.backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
@@ -335,6 +443,7 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
             pl = loss.item() * args.accumulation_steps
             ar = rewards.mean().item()
             al = token_counts.float().mean().item()
+            # NOTE(review): 记录的 KL 是 mean(log π_ref - log π_θ)，符号与 KL(π_θ‖π_ref) 的样本估计相反（只影响日志）。
             kl = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(token_counts.sum().item(), 1)
             gs = grouped_rewards.std(dim=1, unbiased=False).mean().item()
             am, ast = advantages.mean().item(), advantages.std().item()
@@ -445,7 +554,9 @@ if __name__ == "__main__":
     train_ds = AgentRLDataset(args.data_path, tokenizer, max_length=lm_config.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
-    def collate_fn(batch): return {'messages': [b['messages'] for b in batch], 'tools': [b['tools'] for b in batch], 'gt': [b['gt'] for b in batch]}
+    def collate_fn(batch: list[dict[str, Any]]) -> dict[str, list]:
+        """把样本字典列表转成列字典，保持嵌套列表原样（不做张量化）。"""
+        return {'messages': [b['messages'] for b in batch], 'tools': [b['tools'] for b in batch], 'gt': [b['gt'] for b in batch]}
     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler, collate_fn=collate_fn)
     iters = len(loader_for_count)
     total_optimizer_steps = math.ceil(iters / args.accumulation_steps) * args.epochs

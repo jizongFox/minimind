@@ -1,3 +1,9 @@
+"""LoRA 微调：冻结基座，只训练 apply_lora 挂上的 A、B 矩阵。
+
+    h = W x + (α / r) · B A x        W 冻结；A、B 可训练
+    L = assistant 回复 token 的平均交叉熵 + MoE aux
+默认从 full_sft 权重开始；out/ 下只写 LoRA 状态（checkpoints/ 的续训文件仍含完整模型）。请在 trainer/ 目录下运行。
+"""
 import os
 import sys
 
@@ -11,6 +17,7 @@ import warnings
 import torch
 import torch.distributed as dist
 from contextlib import nullcontext
+from typing import Any, Optional
 from torch import optim, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -22,7 +29,28 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
 warnings.filterwarnings('ignore')
 
 
-def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
+def train_epoch(epoch: int, loader: DataLoader, iters: int, lora_params: list[nn.Parameter], start_step: int = 0, wandb: Optional[Any] = None) -> None:
+    """训练一个 epoch 的 LoRA 参数。
+
+    依赖 __main__ 里创建的模块级对象 args / model / optimizer / scaler / autocast_ctx / lm_config。
+
+    每个 micro-batch（input_ids、labels 均为 [B, T]，T = args.max_seq_len）:
+        lr   = get_lr(全局步 = epoch · iters + step, 总步 = epochs · iters)     step 从 start_step + 1 起
+        loss = (CE + aux) / N，N = accumulation_steps
+          CE:  batch 内所有 labels != -100 的下一 token 交叉熵均值（见 MiniMindForCausalLM.forward）
+          aux: MoE 负载均衡损失（非 MoE 恒为 0）
+    每 N 步（或本 epoch 末步）: unscale → 全局梯度范数裁剪 → AdamW → 清梯度。
+    累积得到的是各 micro-batch 均值的平均，不按 token 数加权；末尾不足 N 步的窗口仍除以 N。
+    裁剪和优化只针对 lora_params；梯度仍会穿过冻结的基座传到 A、B（MoE 的 aux 也会经隐藏状态传到前面层的 LoRA）。
+
+    Args:
+        epoch: 从 0 开始的 epoch 序号。
+        loader: 产出 (input_ids, labels) 的 DataLoader。
+        iters: 本 epoch 的总步数（续训时包含已跳过的步）。
+        lora_params: 需要优化的 LoRA 参数列表。
+        start_step: 本 epoch 已完成的步数。
+        wandb: swanlab 模块或 None。
+    """
     start_time = time.time()
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)
@@ -36,10 +64,12 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
+        # GradScaler 只在 float16 时启用；bfloat16 / CPU 下 scale、unscale_、update 都是空操作
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
             scaler.unscale_(optimizer)
+            # g ← g · min(1, grad_clip / (||g||₂ + 1e-6))，范数在所有参与的参数上联合计算
             torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
@@ -165,6 +195,7 @@ if __name__ == "__main__":
     # ========== 9. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
+        # 每个 epoch 用固定种子生成样本顺序（非 DDP）；DDP 时顺序由 DistributedSampler.set_epoch 决定
         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)

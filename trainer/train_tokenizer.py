@@ -1,7 +1,11 @@
 # 注：不建议再重复训练tokenizer（“词典”），MiniMind已自带，此脚本仅供学习和参考。基于不同词典训练的模型将导致输出完全不统一，降低社区的模型复用性
 # Note: It is not recommended to re-train the tokenizer. MiniMind already includes one. This script is for learning and reference only. Training models with different tokenizers will lead to inconsistent outputs and reduce model reusability in the community.
+"""训练字节级 BPE 分词器（仅供学习参考，见文件顶部注释），并做简单自检。
+请在 trainer/ 目录下运行。
+"""
 import os
 import json
+from typing import Iterator
 from tokenizers import decoders, models, pre_tokenizers, trainers, Tokenizer
 
 DATA_PATH = '../dataset/sft_t2t_mini.jsonl'
@@ -10,13 +14,23 @@ VOCAB_SIZE = 6400
 SPECIAL_TOKENS_NUM = 36
 MAX_LINES = 0  # 0 表示读取全部；设为正数则只取前 N 条（快速试跑）
 
-def get_texts(data_path, max_lines=MAX_LINES):
+def get_texts(data_path: str, max_lines: int = MAX_LINES) -> Iterator[str]:
     """逐行产出用于训练 BPE 的文本，兼容两种主线数据格式。
 
     pretrain_t2t(_mini).jsonl 是 {"text": ...}，
     sft_t2t(_mini).jsonl 是 {"conversations": [{"role":..., "content":...}, ...]}。
     原先只解析 conversations，所以把 DATA_PATH 指向预训练语料时一条文本都取不到，
     BPE 仅基于 initial_alphabet 训练，产出一个没有任何 merge 的词表，且全程不报错。
+
+    Args:
+        data_path: JSONL 语料路径。
+        max_lines: 最多产出的样本数，0 表示不限。
+
+    Yields:
+        非空文本；conversations 格式把各条非空 content 用换行连接。
+
+    Raises:
+        ValueError: 没有任何可用文本（迭代到末尾时抛出）。
     """
     used = 0
     with open(data_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -42,7 +56,18 @@ def get_texts(data_path, max_lines=MAX_LINES):
             f'继续训练只会得到一个空词表。'
         )
 
-def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPECIAL_TOKENS_NUM):
+def train_tokenizer(data_path: str, tokenizer_dir: str, vocab_size: int, special_tokens_num: int = SPECIAL_TOKENS_NUM) -> None:
+    """训练 BPE 并写出 tokenizer.json、BPE 词表文件和 tokenizer_config.json（含 chat template）。
+
+    id 从 0 起依次分给 special_tokens_list、附加的 tool / think 标签、占位 buffer（默认共 36 个），
+    所以 <|endoftext|>=0、<|im_start|>=1、<|im_end|>=2。只有 special_tokens_list 保持 special=True。
+
+    Args:
+        data_path: 训练语料 JSONL。
+        tokenizer_dir: 输出目录。
+        vocab_size: 目标词表大小（含上述特殊 token）。
+        special_tokens_num: 特殊 + 附加 + buffer token 的总数。
+    """
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     
@@ -126,7 +151,8 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
         json.dump(config, f, ensure_ascii=False, indent=4)
     print("Tokenizer training completed.")
 
-def eval_tokenizer(tokenizer_dir):
+def eval_tokenizer(tokenizer_dir: str) -> None:
+    """打印模板渲染结果、编解码一致性、压缩率和按字节缓冲的流式解码。"""
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
     messages = [
@@ -166,6 +192,7 @@ def eval_tokenizer(tokenizer_dir):
         encoded = tokenizer.encode(text)
         token_count = len(encoded)
         char_count = len(text)
+        # 压缩率 = 字符数 / token 数，越大越省 token
         compression_ratio = char_count / token_count
         total_compression += compression_ratio
         print(f"样本 {i+1} | 字符数: {char_count:4} | Tokens: {token_count:3} | 压缩率: {compression_ratio:.2f}")
@@ -175,6 +202,7 @@ def eval_tokenizer(tokenizer_dir):
     print('流式解码（字节缓冲）测试：')
     input_ids = model_inputs['input_ids']
     token_cache = []
+    # 单个 token 可能只是半个 UTF-8 字符：累积到解码结果不含 U+FFFD 再输出
     for tid in input_ids:
         token_cache.append(tid)
         current_decode = tokenizer.decode(token_cache)

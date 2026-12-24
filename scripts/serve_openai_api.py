@@ -1,3 +1,4 @@
+"""OpenAI 兼容的 /v1/chat/completions 服务（端口 8998）。请在 scripts/ 目录下运行。"""
 import argparse
 import json
 import re
@@ -13,10 +14,11 @@ import uvicorn
 
 from threading import Thread
 from queue import Queue
+from typing import Any, Iterator, Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
+from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer, PreTrainedModel, PreTrainedTokenizerBase
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from model.model_lora import apply_lora, load_lora
 
@@ -25,7 +27,8 @@ warnings.filterwarnings('ignore')
 app = FastAPI()
 
 
-def init_model(args):
+def init_model(args: argparse.Namespace) -> tuple[PreTrainedModel, PreTrainedTokenizerBase]:
+    """按 --load_from 加载模型与 tokenizer 并放到全局 device；原生权重从 ../{save_dir}/ 读取。"""
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
         moe_suffix = '_moe' if args.use_moe else ''
@@ -33,6 +36,7 @@ def init_model(args):
         model = MiniMindForCausalLM(MiniMindConfig(
             hidden_size=args.hidden_size,
             num_hidden_layers=args.num_hidden_layers,
+            # NOTE(review): MiniMind 不读取 max_seq_len，所以 --max_seq_len 没有任何效果。
             max_seq_len=args.max_seq_len,
             use_moe=bool(args.use_moe),
             inference_rope_scaling=args.inference_rope_scaling
@@ -48,6 +52,8 @@ def init_model(args):
     return model.eval().to(device), tokenizer
 
 
+# 请求体。这里用注释而不是 docstring：pydantic 会把类 docstring 写进 OpenAPI schema。
+# NOTE(review): chat_template_kwargs 可以省略，但显式传 null 会被校验拒绝（已实测）。
 class ChatRequest(BaseModel):
     model: str
     messages: list
@@ -70,18 +76,25 @@ class ChatRequest(BaseModel):
 
 
 class CustomStreamer(TextStreamer):
-    def __init__(self, tokenizer, queue):
+    """把解码出的文本片段放进队列，结束时放 None 作哨兵；跳过 prompt 和 special token。"""
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, queue: Queue) -> None:
+        """queue 由请求线程消费。"""
         super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
         self.queue = queue
         self.tokenizer = tokenizer
 
-    def on_finalized_text(self, text: str, stream_end: bool = False):
+    def on_finalized_text(self, text: str, stream_end: bool = False) -> None:
+        """TextStreamer 回调。"""
         self.queue.put(text)
         if stream_end:
             self.queue.put(None)
 
 
-def parse_response(text):
+def parse_response(text: str) -> tuple[str, Optional[str], Optional[list[dict[str, Any]]]]:
+    """把完整回复拆成 (content, reasoning_content, tool_calls)。
+
+    支持完整的 <think>…</think> 和只有 </think> 两种形式；没有工具调用时 tool_calls 为 None。
+    """
     reasoning_content = None
     think_match = re.search(r'<think>(.*?)</think>', text, re.DOTALL)
     if think_match:
@@ -103,7 +116,16 @@ def parse_response(text):
     return text.strip(), reasoning_content, tool_calls or None
 
 
-def generate_stream_response(messages, temperature, top_p, max_tokens, tools=None, open_thinking=False):
+def generate_stream_response(messages: list, temperature: float, top_p: float, max_tokens: int, tools: Optional[list] = None, open_thinking: bool = False) -> Iterator[str]:
+    """在后台线程生成，把文本切成 OpenAI 风格的增量逐个产出。
+
+    开启 thinking 时，</think> 之前的内容作为 reasoning_content；之后作为 content，其中
+    <tool_call>…</tool_call> 整块解析成一个 tool_calls 增量。temperature ≤ 0 时贪心。
+    使用全局 model / tokenizer / device。
+
+    Yields:
+        {"choices": [...]} 或 {"error": ...} 的 JSON 字符串。
+    """
     try:
         new_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools or None, open_thinking=open_thinking)
         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
@@ -111,7 +133,8 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
         queue = Queue()
         streamer = CustomStreamer(tokenizer, queue)
 
-        def _generate():
+        def _generate() -> None:
+            """生成线程入口；异常以 {"error": ...} 放进队列，随后放哨兵 None。"""
             try:
                 model.generate(
                     inputs.input_ids,
@@ -173,6 +196,7 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
                 field = 'content' if thinking_ended else 'reasoning_content'
                 pos = pending.find(marker)
                 if pos < 0:
+                    # 缓冲区末尾若是 marker 的前缀，先留着等下一个片段
                     keep = next((n for n in range(len(marker) - 1, 0, -1)
                                  if pending.endswith(marker[:n])), 0)
                     end = len(pending) - keep
@@ -199,6 +223,8 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
         yield json.dumps({"error": str(e)})
 
 
+# stream=True 返回 SSE（"data: {...}"），否则返回一个 chat.completion 字典。
+# 这里不写返回注解和 docstring：FastAPI 会把返回注解当作 response_model，把 docstring 写进 OpenAPI 描述。
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest):
     try:
@@ -269,6 +295,7 @@ if __name__ == "__main__":
     parser.add_argument('--num_hidden_layers', default=8, type=int, help="隐藏层数量")
     parser.add_argument('--max_seq_len', default=8192, type=int, help="最大序列长度")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
+    # NOTE(review): 帮助文字写“4倍”，但 MiniMindConfig 里 YaRN 的 factor 是 16。
     parser.add_argument('--inference_rope_scaling', default=False, action='store_true', help="启用RoPE位置编码外推（4倍，仅解决位置编码问题）")
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help="运行设备")
     args = parser.parse_args()

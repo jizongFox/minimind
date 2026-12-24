@@ -1,3 +1,8 @@
+"""全量监督微调（SFT）：全部参数参与训练。
+
+    L = assistant 回复 token 的平均交叉熵 + MoE aux
+数据: SFTDataset（仅 assistant 段有标签）。默认从 pretrain 权重开始。请在 trainer/ 目录下运行。
+"""
 import os
 import sys
 
@@ -11,6 +16,7 @@ import warnings
 import torch
 import torch.distributed as dist
 from contextlib import nullcontext
+from typing import Any, Optional
 from torch import optim, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -21,7 +27,26 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
 warnings.filterwarnings('ignore')
 
 
-def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
+def train_epoch(epoch: int, loader: DataLoader, iters: int, start_step: int = 0, wandb: Optional[Any] = None) -> None:
+    """训练一个 epoch 的监督语言模型。
+
+    依赖 __main__ 里创建的模块级对象 args / model / optimizer / scaler / autocast_ctx / lm_config。
+
+    每个 micro-batch（input_ids、labels 均为 [B, T]，T = args.max_seq_len）:
+        lr   = get_lr(全局步 = epoch · iters + step, 总步 = epochs · iters)     step 从 start_step + 1 起
+        loss = (CE + aux) / N，N = accumulation_steps
+          CE:  batch 内所有 labels != -100 的下一 token 交叉熵均值（见 MiniMindForCausalLM.forward）
+          aux: MoE 负载均衡损失（非 MoE 恒为 0）
+    每 N 步（或本 epoch 末步）: unscale → 全局梯度范数裁剪 → AdamW → 清梯度。
+    累积得到的是各 micro-batch 均值的平均，不按 token 数加权；末尾不足 N 步的窗口仍除以 N。
+
+    Args:
+        epoch: 从 0 开始的 epoch 序号。
+        loader: 产出 (input_ids, labels) 的 DataLoader。
+        iters: 本 epoch 的总步数（续训时包含已跳过的步）。
+        start_step: 本 epoch 已完成的步数。
+        wandb: swanlab 模块或 None。
+    """
     start_time = time.time()
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)
@@ -35,10 +60,12 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
+        # GradScaler 只在 float16 时启用；bfloat16 / CPU 下 scale、unscale_、update 都是空操作
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
             scaler.unscale_(optimizer)
+            # g ← g · min(1, grad_clip / (||g||₂ + 1e-6))，范数在所有参与的参数上联合计算
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
             scaler.step(optimizer)
@@ -48,10 +75,12 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
         if step % args.log_interval == 0 or step == iters:
             spend_time = time.time() - start_time
+            # 只反映当前这个 micro-batch（乘回 N），不是整个累积窗口的平均
             current_loss = loss.item() * args.accumulation_steps
             current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
             current_logits_loss = current_loss - current_aux_loss
             current_lr = optimizer.param_groups[-1]['lr']
+            # 按本 epoch 已跑步数的平均耗时外推剩余分钟数（向下取整）
             eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
@@ -62,6 +91,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             ckp = f'{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
             raw_model = getattr(raw_model, '_orig_mod', raw_model)
+            # 推理权重存 float16；续训所需的完整状态由下面的 lm_checkpoint 另存（保持原精度）
             state_dict = raw_model.state_dict()
             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, 
@@ -151,6 +181,7 @@ if __name__ == "__main__":
     # ========== 8. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
+        # 每个 epoch 用固定种子生成样本顺序（非 DDP）；DDP 时顺序由 DistributedSampler.set_epoch 决定
         setup_seed(args.seed + epoch); indices = torch.randperm(len(train_ds)).tolist()
         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)

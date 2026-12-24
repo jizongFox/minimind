@@ -1,14 +1,18 @@
+# Streamlit 对话界面（在 scripts/ 目录执行 `streamlit run web_demo.py`）。
+# 模型列表来自本脚本目录下含权重文件的子目录；支持思考折叠、模拟工具调用和流式输出。
+# 模块说明用注释而不是 docstring：开启 magic.displayRootDocString 时 Streamlit 会把模块 docstring 渲染到页面上。
 import random
 import re
 import json
 import os
 import sys
 from threading import Thread
+from typing import Any
 
 import torch
 import numpy as np
 import streamlit as st
-from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
+from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer, PreTrainedModel, PreTrainedTokenizerBase
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from trainer.trainer_utils import safe_math_eval
@@ -103,7 +107,8 @@ LANG_TEXTS = {
     }
 }
 
-def get_text(key):
+def get_text(key: str) -> str:
+    """按当前界面语言取文案；缺失时回退到中文，再回退到 key 本身。"""
     lang = st.session_state.get('lang', 'en')
     return LANG_TEXTS.get(lang, {}).get(key, LANG_TEXTS['zh'].get(key, key))
 
@@ -125,7 +130,8 @@ TOOL_SHORT_NAMES = {
     'get_exchange_rate': '汇率', 'translate_text': '翻译'
 }
 
-def execute_tool(tool_name, args):
+def execute_tool(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """模拟工具：计算、时间、随机数、字数给出实际结果，其余返回占位内容；异常返回 {"error": ...}。"""
     import datetime
     try:
         if tool_name == 'calculate_math':
@@ -150,10 +156,12 @@ def execute_tool(tool_name, args):
         return {"error": str(e)}
 
 
-def process_assistant_content(content, is_streaming=False):
+def process_assistant_content(content: str, is_streaming: bool = False) -> str:
+    """把模型原始文本转成页面用的 HTML：tool_call 渲染成卡片，思考段折叠。内容不做 HTML 转义。"""
     # 处理tool_call标签，格式化显示
     if '<tool_call>' in content:
-        def format_tool_call(match):
+        def format_tool_call(match: re.Match[str]) -> str:
+            """JSON 解析失败时原样保留。"""
             try:
                 tc = json.loads(match.group(1))
                 name = tc.get('name', 'unknown')
@@ -165,6 +173,7 @@ def process_assistant_content(content, is_streaming=False):
     
     # 流式生成且开启思考时，一开始就放到折叠里
     if is_streaming and st.session_state.get('enable_thinking', False) and '</think>' not in content and '<think>' not in content:
+        # 启发式：出现以“我是 / 您好 / 你好”开头的新段落时，认为正式回答开始
         m = re.search(r'(\n\n(?:我是|您好|你好)[^\n]*)', content)
         if m and m.start(1) > 5:
             i = m.start(1)
@@ -175,7 +184,8 @@ def process_assistant_content(content, is_streaming=False):
             return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">思考中...</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto; display: flex; flex-direction: column-reverse;"><div style="margin-bottom: auto;">{content.strip().replace(chr(10), "<br>")}</div></div></details>'
 
     if '<think>' in content and '</think>' in content:
-        def format_think(match):
+        def format_think(match: re.Match[str]) -> str:
+            """闭合的思考块；只含换行时删除。"""
             think_content = match.group(2)
             if think_content.replace('\n', '').strip():  # 不是全换行
                 return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">已思考</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto;">{think_content.strip()}</div></details>'
@@ -183,13 +193,15 @@ def process_assistant_content(content, is_streaming=False):
         content = re.sub(r'(<think>)(.*?)(</think>)', format_think, content, flags=re.DOTALL)
 
     if '<think>' in content and '</think>' not in content:
-        def format_think_in_progress(match):
+        def format_think_in_progress(match: re.Match[str]) -> str:
+            """尚未闭合的 <think>，显示为“思考中”。"""
             tc = match.group(1)
             return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">思考中...</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto; display: flex; flex-direction: column-reverse;"><div style="margin-bottom: auto;">{tc.strip().replace(chr(10), "<br>")}</div></div></details>'
         content = re.sub(r'<think>(.*?)$', format_think_in_progress, content, flags=re.DOTALL)
 
     if '<think>' not in content and '</think>' in content:
-        def format_think_no_start(match):
+        def format_think_no_start(match: re.Match[str]) -> str:
+            """只有 </think> 的情况（<think> 在生成前缀里）。"""
             think_content = match.group(1)
             if think_content.replace('\n', '').strip():
                 return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">已思考</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto;">{think_content.strip()}</div></details>'
@@ -200,7 +212,8 @@ def process_assistant_content(content, is_streaming=False):
 
 
 @st.cache_resource
-def load_model_tokenizer(model_path):
+def load_model_tokenizer(model_path: str) -> tuple[PreTrainedModel, PreTrainedTokenizerBase]:
+    """加载 transformers 格式模型（trust_remote_code），CUDA 上转 float16；结果由 st.cache_resource 缓存。"""
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         trust_remote_code=True
@@ -214,12 +227,14 @@ def load_model_tokenizer(model_path):
     return model, tokenizer
 
 
-def clear_chat_messages():
+def clear_chat_messages() -> None:
+    """清空会话历史（当前界面未调用）。"""
     del st.session_state.messages
     del st.session_state.chat_messages
 
 
-def init_chat_messages():
+def init_chat_messages() -> list[dict[str, str]]:
+    """渲染或初始化历史（当前界面未调用，main 里有同样的逻辑）。"""
     if "messages" in st.session_state:
         for i, message in enumerate(st.session_state.messages):
             if message["role"] == "assistant":
@@ -235,7 +250,8 @@ def init_chat_messages():
 
     return st.session_state.messages
 
-def regenerate_answer(index):
+def regenerate_answer(index: int) -> None:
+    """删掉最后一条消息并重跑脚本（当前界面未调用，index 未使用）。"""
     st.session_state.messages.pop()
     st.session_state.chat_messages.pop()
     st.rerun()
@@ -304,7 +320,8 @@ st.markdown(
 )
 
 
-def setup_seed(seed):
+def setup_seed(seed: int) -> None:
+    """给 random / numpy / torch / CUDA 设种子。"""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -314,7 +331,8 @@ def setup_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 
-def main():
+def main() -> None:
+    """渲染历史并处理输入：流式生成；回复含 tool_call 时执行并续写（最多 16 轮）。"""
     model, tokenizer = load_model_tokenizer(model_path)
 
     if "messages" not in st.session_state:
@@ -340,6 +358,7 @@ def main():
         delattr(st.session_state, 'last_user_message')
         delattr(st.session_state, 'regenerate_index')
 
+    # NOTE(review): 用户输入和模型输出未经转义就用 unsafe_allow_html 渲染，对外开放时有 XSS 风险。
     if prompt:
         st.markdown(
             f'<div style="display: flex; justify-content: flex-end;"><div style="display: inline-block; margin: 10px 0; padding: 8px 12px 8px 12px; background-color: #3d4450; border-radius: 22px; color: white;">{prompt}</div></div>',
@@ -354,6 +373,7 @@ def main():
 
         tools = [t for t in TOOLS if t['function']['name'] in st.session_state.get('selected_tools', [])] or None
         sys_prompt = [] if tools else [{"role": "system", "content": "你是MiniMind，一个乐于助人、知识渊博的AI助手。请用完整且友好的方式回答用户问题。"}]
+        # 只带最近 history_chat_num 条历史 + 本次提问
         st.session_state.chat_messages = st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
         template_kwargs = {"tokenize": False, "add_generation_prompt": True}
         if st.session_state.get('enable_thinking', False):
@@ -367,6 +387,8 @@ def main():
         streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
         generation_kwargs = {
             "input_ids": inputs.input_ids,
+            # NOTE(review): MiniMind 自定义 generate 只认 max_new_tokens，这里的 max_length 被忽略，
+            #              “最大生成长度”滑块对这类模型无效（已实测）。
             "max_length": inputs.input_ids.shape[1] + st.session_state.max_new_tokens,
             "num_return_sequences": 1,
             "do_sample": True,
@@ -386,6 +408,7 @@ def main():
             placeholder.markdown(process_assistant_content(answer, is_streaming=True), unsafe_allow_html=True)
 
         full_answer = answer
+        # 工具调用循环：执行本轮 tool_call，把结果追加进对话后再生成
         for _ in range(16):
             tool_calls = re.findall(r'<tool_call>(.*?)</tool_call>', answer, re.DOTALL)
             if not tool_calls:
@@ -395,6 +418,8 @@ def main():
             for tc_str in tool_calls:
                 try:
                     tc = json.loads(tc_str.strip())
+                    # NOTE(review): calculate_math 可能返回 complex（如 (-8)**(1/3)），下面的 json.dumps 会抛错，
+                    #              并被 except: pass 静默吞掉，这条工具结果就丢了。
                     result = execute_tool(tc.get('name', ''), tc.get('arguments', {}))
                     st.session_state.chat_messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)})
                     tool_results.append(f'<div style="background: rgba(90, 130, 110, 0.20); border: 1px solid rgba(150, 200, 170, 0.30); padding: 10px 12px; border-radius: 12px; margin: 6px 0;"><div style="font-size:12px;opacity:.75;display:block;margin:0 0 6px 0;line-height:1;">ToolCalled</div><div><b>{tc.get("name", "")}</b>: {json.dumps(result, ensure_ascii=False)}</div></div>')

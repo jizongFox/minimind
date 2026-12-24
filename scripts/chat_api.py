@@ -1,3 +1,4 @@
+"""最小的 OpenAI 兼容接口终端对话客户端（Ctrl-C 退出）。"""
 from openai import OpenAI
 
 client = OpenAI(
@@ -13,6 +14,7 @@ while True:
     conversation_history.append({"role": "user", "content": query})
     response = client.chat.completions.create(
         model="minimind-local:latest",
+        # 最近 history_messages_num 条历史 + 本次提问
         messages=conversation_history[-(history_messages_num + 1):],
         stream=stream,
         temperature=0.8,
@@ -34,6 +36,7 @@ while True:
             delta = chunk.choices[0].delta
             if delta is None:
                 continue
+            # 思考内容用灰色打印，不写进历史
             r = getattr(delta, 'reasoning_content', None) or ""
             c = delta.content or ""
             if r:

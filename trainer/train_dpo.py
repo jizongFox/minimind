@@ -1,3 +1,9 @@
+"""DPO（Rafailov et al., arXiv:2305.18290, 式 7）:
+
+    L = -E log σ( β·[log π_θ(y_w|x) - log π_ref(y_w|x)] - β·[log π_θ(y_l|x) - log π_ref(y_l|x)] )
+y_w = chosen，y_l = rejected；log π(y|x) = 所有 assistant 回复 token 的对数概率之和（不按长度归一化）。
+π_ref 是冻结的初始模型。请在 trainer/ 目录下运行。
+"""
 import os
 import sys
 
@@ -12,6 +18,9 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 from contextlib import nullcontext
+from typing import Any, Optional
+from jaxtyping import Float, Int
+from torch import Tensor
 from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -22,7 +31,16 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
 warnings.filterwarnings('ignore')
 
 
-def logits_to_log_probs(logits, labels):
+def logits_to_log_probs(logits: Float[Tensor, "batch seq vocab"], labels: Int[Tensor, "batch seq"]) -> Float[Tensor, "batch seq"]:
+    """取每个位置目标 token 的对数概率: out[b, t] = log softmax(logits[b, t])[labels[b, t]]。
+
+    Args:
+        logits: [batch, seq, vocab]。
+        labels: [batch, seq]，下一个 token 的 id（DPODataset 已移位，不含 -100）。
+
+    Returns:
+        [batch, seq]。
+    """
     # logits shape: (batch_size, seq_len, vocab_size)
     # labels shape: (batch_size, seq_len)
     # log_probs shape: (batch_size, seq_len)
@@ -31,7 +49,23 @@ def logits_to_log_probs(logits, labels):
     return log_probs_per_token
 
 
-def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
+def dpo_loss(ref_log_probs: Float[Tensor, "batch seq"], policy_log_probs: Float[Tensor, "batch seq"], mask: Int[Tensor, "batch seq"], beta: float) -> Float[Tensor, ""]:
+    """DPO 损失。batch 维必须是 [全部 chosen; 全部 rejected]，第 i 行与第 i + batch/2 行成对。
+
+        s(π) = Σ_t mask_t · log π_t                                    [batch]
+        Δ = (s_θ,chosen - s_θ,rejected) - (s_ref,chosen - s_ref,rejected)   [batch/2]
+        L = mean( -log σ(β · Δ) )
+    s 对所有 assistant 轮次求和；chosen 与 rejected 的历史轮次完全相同时，这部分在 Δ 中抵消。
+
+    Args:
+        ref_log_probs: 参考模型逐 token log π，无梯度。
+        policy_log_probs: 策略模型逐 token log π，梯度经此回传。
+        mask: 1 = 计入的 assistant token。
+        beta: β。
+
+    Returns:
+        标量。
+    """
     # ref_log_probs 和 policy_log_probs 都是 shape: (batch_size, seq_len)
     ref_log_probs = (ref_log_probs * mask).sum(dim=1)
     policy_log_probs = (policy_log_probs * mask).sum(dim=1)
@@ -50,7 +84,18 @@ def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
     return loss.mean()
 
 
-def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=None, beta=0.1):
+def train_epoch(epoch: int, loader: DataLoader, iters: int, ref_model: torch.nn.Module, lm_config: MiniMindConfig, start_step: int = 0, wandb: Optional[Any] = None, beta: float = 0.1) -> None:
+    """DPO 训练一个 epoch。
+
+    依赖模块级 args / model / optimizer / scaler / autocast_ctx。
+        loss = (dpo_loss + aux) / accumulation_steps
+
+    Args:
+        ref_model: 冻结的参考模型。
+        lm_config: 只用于拼检查点文件名。
+        beta: DPO 的 β。
+        其余参数含义同监督训练。
+    """
     start_time = time.time()
 
     for step, batch in enumerate(loader, start=start_step + 1):
@@ -60,6 +105,7 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
         y_rejected = batch['y_rejected'].to(args.device)
         mask_chosen = batch['mask_chosen'].to(args.device)
         mask_rejected = batch['mask_rejected'].to(args.device)
+        # 各 [B, L]，L = max_seq_len - 1；拼成 [2B, L]，前 B 行 chosen、后 B 行 rejected（dpo_loss 依赖这个顺序）
         x = torch.cat([x_chosen, x_rejected], dim=0)
         y = torch.cat([y_chosen, y_rejected], dim=0)
         mask = torch.cat([mask_chosen, mask_rejected], dim=0)
@@ -70,9 +116,10 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
 
         with autocast_ctx:
             with torch.no_grad():
+                # 没有 attention_mask：右侧 padding 在因果注意力下不会影响前面的位置
                 ref_outputs = ref_model(x)
                 ref_logits = ref_outputs.logits
-            ref_log_probs = logits_to_log_probs(ref_logits, y)
+            ref_log_probs = logits_to_log_probs(ref_logits, y)  # [2B, L]
             
             outputs = model(x)
             logits = outputs.logits
@@ -82,10 +129,12 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
             loss = dpo_loss_val + outputs.aux_loss
             loss = loss / args.accumulation_steps
 
+        # GradScaler 只在 float16 时启用；bfloat16 / CPU 下 scale、unscale_、update 都是空操作
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
             scaler.unscale_(optimizer)
+            # g ← g · min(1, grad_clip / (||g||₂ + 1e-6))，范数在所有参与的参数上联合计算
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
@@ -205,6 +254,7 @@ if __name__ == "__main__":
     # ========== 8. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
+        # 每个 epoch 用固定种子生成样本顺序（非 DDP）；DDP 时顺序由 DistributedSampler.set_epoch 决定
         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)

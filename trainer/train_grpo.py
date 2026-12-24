@@ -1,3 +1,14 @@
+"""GRPO / CISPO：不用价值网络，以同一 prompt 的多条回复做组内相对优势。
+
+记号: B = prompt 数，G = num_generations，rows = B·G，R = 补全长度。
+    A_ij = (r_ij - mean_j r_ij) / (std_j r_ij + 1e-4)        同一 prompt i 的 G 条回复内归一化
+    KL_t = u_t - log u_t - 1，u = π_ref / π_θ                 (DeepSeekMath, arXiv:2402.03300, 式 4)
+    grpo:  L_t = -[ min(ρ_t·A, clip(ρ_t, 1-ε, 1+ε)·A) - β·KL_t ]        ρ = π_θ / π_old（式 3）
+    cispo: L_t = -[ sg(min(ρ_t, ε_high))·A·log π_θ,t - β·KL_t ]
+    policy_loss = 各回复内对有效 token 取均值，再对回复取均值
+cispo 参见 MiniMax-M1 (arXiv:2506.13585) 式 4-5。与论文不同：上界直接是 ε_high（论文是 1 + ε_high），
+先按回复平均（论文对组内全部 token 一起平均），并额外加了 β·KL。请在 trainer/ 目录下运行。
+"""
 import os
 import sys
 
@@ -15,6 +26,9 @@ import torch.nn.functional as F
 import torch.distributed as dist
 from transformers import AutoTokenizer
 from contextlib import nullcontext
+from typing import Any, Optional
+from jaxtyping import Float
+from torch import Tensor
 from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -23,12 +37,22 @@ from transformers import AutoModel
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import RLAIFDataset
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, rep_penalty, resolve_dtype
-from trainer.rollout_engine import create_rollout_engine
+from trainer.rollout_engine import create_rollout_engine, RolloutEngine
 
 warnings.filterwarnings('ignore')
 
 
-def calculate_rewards(prompts, responses, reward_model):
+def calculate_rewards(prompts: list[str], responses: list[str], reward_model: LMForRewardModel) -> Float[Tensor, " rows"]:
+    """逐条打分，responses[i·G + j] 属于 prompts[i]（使用模块级 args）。
+
+    单条得分 = 长度分 ±0.5（[20, 800] 字符）
+             + 含 </think> 时: 思考长度 [20, 300] 记 +1.0 否则 -0.5；</think> 恰好一个 +0.25 否则 -0.25
+             - rep_penalty(answer) + reward_model 分数（[-3, 3]）
+    总分不再截断。
+
+    Returns:
+        [B·G]，float32。
+    """
     rewards = torch.zeros(len(responses), device=args.device)
 
     with torch.no_grad():
@@ -41,6 +65,7 @@ def calculate_rewards(prompts, responses, reward_model):
                 response = responses[response_idx]
                 prompt = prompts[i]
 
+                # 从渲染后的 prompt 里抠出历史消息（不匹配 tool 角色）
                 pattern = r"<\|im_start\|>(system|user|assistant)\s+(.*?)<\|im_end\|>"
                 matches = re.findall(pattern, prompt, re.DOTALL)
                 messages = [{"role": role, "content": content.strip()} for role, content in matches]
@@ -62,11 +87,24 @@ def calculate_rewards(prompts, responses, reward_model):
     return rewards
 
 
-def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model, start_step=0, wandb=None, use_sglang=False):
+def grpo_train_epoch(epoch: int, loader: DataLoader, iters: int, rollout_engine: RolloutEngine, ref_model: torch.nn.Module, reward_model: LMForRewardModel, start_step: int = 0, wandb: Optional[Any] = None, use_sglang: bool = False) -> None:
+    """GRPO / CISPO 一个 epoch。每个 batch 采样、打分后做一次梯度累积步（公式见模块说明）。
+
+    依赖模块级 model / tokenizer / args / lm_config / autocast_ctx / optimizer / scheduler。
+
+    Args:
+        loader: 产出 {'prompt': list[str], ...}。
+        iters: 本 epoch 总步数（含续训跳过的步）。
+        ref_model: 冻结的参考模型。
+        start_step: 本 epoch 已完成的步数。
+        wandb: swanlab 模块或 None。
+        use_sglang: 目前未使用。
+    """
     for step, batch in enumerate(loader, start=start_step + 1):
         prompts = batch['prompt']  # list[str], length B
         prompt_inputs = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False,
                                   padding_side="left", add_special_tokens=False).to(args.device)
+        # 只保留 prompt 末尾的 max_seq_len 个 token
         if args.max_seq_len:
             prompt_inputs["input_ids"] = prompt_inputs["input_ids"][:, -args.max_seq_len:]
             prompt_inputs["attention_mask"] = prompt_inputs["attention_mask"][:, -args.max_seq_len:]
@@ -81,10 +119,10 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
         outputs = rollout_result.output_ids
         completion_ids = rollout_result.completion_ids
         completions = rollout_result.completions
-        old_per_token_logps = rollout_result.per_token_logps.to(args.device).detach()
+        old_per_token_logps = rollout_result.per_token_logps.to(args.device).detach()  # [rows, R]
         prompt_lens = rollout_result.prompt_lens.to(args.device)
-        full_mask = (outputs != tokenizer.pad_token_id).long()
-        logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)
+        full_mask = (outputs != tokenizer.pad_token_id).long()  # [rows, T]
+        logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)  # [rows, R]，预测第 j 个补全 token 的位置
         full_mask.scatter_(1, logp_pos + 1, rollout_result.completion_mask.to(args.device, dtype=full_mask.dtype))
 
         rewards = calculate_rewards(prompts, completions, reward_model).to(args.device)  # [B*num_gen]
@@ -92,9 +130,11 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
         with autocast_ctx:
             res = model(outputs, attention_mask=full_mask)
             aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
+            # [rows, T-1, V] → 目标 token 的 log π_θ → 取补全位置 [rows, R]
             per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
 
         with torch.no_grad():
+            # log π_ref，对齐方式相同: [rows, R]
             ref_per_token_logps = F.log_softmax(ref_model(outputs, attention_mask=full_mask).logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
 
         if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
@@ -112,30 +152,37 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
                     Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
                 Logger('='*100)
 
+        # 组内优势（总体标准差）；一条回复的所有 token 共用一个 A。G = 1 时 A 恒为 0
         grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
         advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
 
         completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
+        # loss 掩码: 实际生成、且到第一个 EOS（含）为止
         is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
         eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
         completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
 
+        # kl_div = log u = log π_ref - log π_θ
         kl_div = ref_per_token_logps - per_token_logps
         per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
         ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
         if args.loss_type == "cispo":
+            # 截断后的重要性权重只当系数（detach），梯度经 log π_θ 和 KL 项回传
             clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
             per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
         else:
+            # PPO 式裁剪，梯度经 ρ = exp(log π_θ - log π_old) 回传
             clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
             per_token_loss1 = ratio * advantages.unsqueeze(1)
             per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
             per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+        # 先在每条回复的有效 token 上平均，再对 rows 平均
         policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
         loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
+        # NOTE(review): 没有 GradScaler；--dtype float16 时梯度可能下溢（未实测）。
         loss.backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
@@ -146,10 +193,13 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
             optimizer.zero_grad()
 
         if step % args.log_interval == 0 or step == iters:
+            # 记录的 Actor Loss 包含 aux_loss
             policy_loss_val = loss.item() * args.accumulation_steps
             current_aux_loss = aux_loss.item()
             avg_reward_val = rewards.mean().item()
             avg_len_val = completion_mask.sum(dim=1).float().mean().item()
+            # NOTE(review): 记录的 KL_ref 是 mean(log π_ref - log π_θ)，符号与 KL(π_θ‖π_ref) 的样本估计相反。
+            #              只影响日志，loss 里的 KL 项是正确的。
             kl_ref_val = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(completion_mask.sum().item(), 1)
             advantages_mean_val = advantages.mean().item()
             advantages_std_val = advantages.std().item()

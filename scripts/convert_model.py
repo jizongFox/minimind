@@ -1,3 +1,6 @@
+"""权重格式转换：原生 torch .pth ↔ Hugging Face 目录（MiniMind 自定义代码或 Qwen3 / Qwen3Moe 结构），
+以及 LoRA 合并、chat template 导出。请在 scripts/ 目录下运行；部分函数依赖 __main__ 里定义的全局 lm_config。
+"""
 import os
 import sys
 import json
@@ -13,7 +16,11 @@ from model.model_lora import apply_lora, merge_lora
 
 warnings.filterwarnings('ignore', category=UserWarning)
 
-def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=torch.float16):
+def convert_torch2transformers_minimind(torch_path: str, transformers_path: str, dtype: torch.dtype = torch.float16) -> None:
+    """导出为带自定义代码（trust_remote_code）的 transformers 目录，model_minimind.py 会被一起复制。
+
+    权重以 strict=False 载入后整体转为 dtype。依赖全局 lm_config。
+    """
     MiniMindConfig.register_for_auto_class()
     MiniMindForCausalLM.register_for_auto_class("AutoModelForCausalLM")
     lm_model = MiniMindForCausalLM(lm_config)
@@ -37,7 +44,12 @@ def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=tor
 
 
 # QwenForCausalLM/LlamaForCausalLM结构兼容生态
-def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float16):
+def convert_torch2transformers(torch_path: str, transformers_path: str, dtype: torch.dtype = torch.float16) -> None:
+    """导出为 Qwen3 / Qwen3Moe 结构（不需要自定义代码）。依赖全局 lm_config。
+
+    MoE 且 transformers ≥ 5 时，把逐专家权重打包为（E = 专家数，I = moe_intermediate_size，H = hidden_size）:
+        gate_up_proj [E, 2I, H]（前 I 行 gate，后 I 行 up），down_proj [E, H, I]
+    """
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     state_dict = torch.load(torch_path, map_location=device)
     common_config = {
@@ -73,6 +85,7 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
         qwen_model = Qwen3MoeForCausalLM(qwen_config)
         # ======= transformers-5.0的兼容低版本写法 =======
         if int(transformers.__version__.split('.')[0]) >= 5:
+            # 删掉逐专家的键（路由器 mlp.gate 的键不含 'experts.'，保留），换成打包张量
             new_sd = {k: v for k, v in state_dict.items() if 'experts.' not in k or 'gate.weight' in k}
             for l in range(lm_config.num_hidden_layers):
                 p = f'model.layers.{l}.mlp.experts'
@@ -98,13 +111,18 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
     print(f"模型已保存为 Transformers 格式: {transformers_path}")
 
 
-def convert_transformers2torch(transformers_path, torch_path):
+def convert_transformers2torch(transformers_path: str, torch_path: str) -> None:
+    """transformers 目录 → float16 的原生 state_dict。"""
     model = AutoModelForCausalLM.from_pretrained(transformers_path, trust_remote_code=True)
     torch.save({k: v.cpu().half() for k, v in model.state_dict().items()}, torch_path)
     print(f"模型已保存为 PyTorch 格式: {torch_path}")
 
 
-def convert_merge_base_lora(base_torch_path, lora_path, merged_torch_path, lora_rank=16):
+def convert_merge_base_lora(base_torch_path: str, lora_path: str, merged_torch_path: str, lora_rank: int = 16) -> None:
+    """基座权重 + LoRA → 合并后的原生权重。依赖全局 lm_config。
+
+    lora_rank 须与训练时一致；α 不用传，LoRA 文件里的 scaling 会在加载时恢复。
+    """
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     lm_model = MiniMindForCausalLM(lm_config).to(device)
     state_dict = torch.load(base_torch_path, map_location=device)
@@ -114,13 +132,15 @@ def convert_merge_base_lora(base_torch_path, lora_path, merged_torch_path, lora_
     print(f"LoRA 已合并并保存为基模结构 PyTorch 格式: {merged_torch_path}")
 
 
-def convert_jinja_to_json(jinja_path):
+def convert_jinja_to_json(jinja_path: str) -> None:
+    """把模板文件打印成可粘贴进 tokenizer_config.json 的 "chat_template" 字段。"""
     with open(jinja_path, 'r') as f: template = f.read()
     escaped = json.dumps(template)
     print(f'"chat_template": {escaped}')
 
 
-def convert_json_to_jinja(json_file_path, output_path):
+def convert_json_to_jinja(json_file_path: str, output_path: str) -> None:
+    """从 JSON 配置里取出 chat_template，写成 .jinja 文件。"""
     with open(json_file_path, 'r') as f: config = json.load(f)
     template = config['chat_template']
     with open(output_path, 'w') as f: f.write(template)
