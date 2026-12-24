@@ -6,7 +6,7 @@ W 是原权重（由训练脚本冻结），A、B 是 LoRA 参数。参见 Hu et
 """
 
 import torch
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, cast
 from torch import optim, nn, Tensor
 from jaxtyping import Float
 
@@ -110,7 +110,7 @@ def load_lora(model: "PreTrainedModel", path: str) -> None:
                 for k, v in state_dict.items()
                 if f"{name}.lora." in k
             }
-            module.lora.load_state_dict(lora_state, strict=False)
+            cast(LoRA, module.lora).load_state_dict(lora_state, strict=False)
 
 
 def save_lora(model: nn.Module, path: str) -> None:
@@ -157,9 +157,11 @@ def merge_lora(model: "PreTrainedModel", lora_path: str, save_path: str) -> None
             state_dict[f"{name}.weight"] = module.weight.data.clone().cpu().float()
             if hasattr(module, "lora"):
                 delta = (
-                    module.lora.B.weight.data.float()
-                    @ module.lora.A.weight.data.float()
-                ) * module.lora.scaling.float()  # [out, in]
+                    cast(LoRA, module.lora).B.weight.data.float()
+                    @ cast(LoRA, module.lora).A.weight.data.float()
+                ) * cast(
+                    LoRA, module.lora
+                ).scaling.float()  # [out, in]
                 state_dict[f"{name}.weight"] += delta.cpu()
             state_dict[f"{name}.weight"] = state_dict[f"{name}.weight"].half()
     torch.save(state_dict, save_path)

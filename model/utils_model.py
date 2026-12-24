@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Protocol, TYPE_CHECKING
+from typing import Any, Optional, Protocol, TYPE_CHECKING
 
 import torch
 from jaxtyping import Float, Int
@@ -79,6 +79,10 @@ class RotaryEmbedding(nn.Module):
     切片返回 [seq_length, dim] 的 cos / sin，供 Attention 对 q、k 施加旋转。
     """
 
+    # register_buffer 注册的属性，类型检查器推断不出，这里声明
+    freqs_cos: Tensor
+    freqs_sin: Tensor
+
     def __init__(
         self,
         *,
@@ -97,7 +101,7 @@ class RotaryEmbedding(nn.Module):
         """
         super().__init__()
         # 建表参数只存一份，forward 里重算时复用
-        self._table_args = dict(
+        self._table_args: dict[str, Any] = dict(
             dim=dim,
             end=max_position_embeddings,
             rope_base=rope_base,

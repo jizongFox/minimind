@@ -22,7 +22,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from contextlib import nullcontext
-from typing import Any, Optional
+from typing import Any, Optional, cast
 from jaxtyping import Float, Int
 from torch import Tensor
 from torch import optim, nn
@@ -758,6 +758,7 @@ if __name__ == "__main__":
     # ========== 5. 初始化模型和数据 ==========
     base_weight = args.from_weight
     # Actor模型
+    actor_model: torch.nn.Module  # 之后会被 torch.compile / DDP 包装替换
     actor_model, tokenizer = init_model(lm_config, base_weight, device=args.device)
     tokenizer.truncation_side = (
         "left"  # 与 GRPO 一致，超长时保留最近的提问和 assistant 生成前缀
@@ -768,6 +769,7 @@ if __name__ == "__main__":
     ckp = f"{args.save_dir}/{base_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
     # NOTE(review): 这里无条件读取权重文件，--from_weight none 时会找不到文件（init_model 会跳过，这里不会）。
     state_dict = torch.load(ckp, map_location=args.device)
+    critic_model: torch.nn.Module
     critic_model = CriticModel(lm_config)
     # 用语言模型权重初始化 critic 主干，value_head 保持随机初始化
     critic_model.load_state_dict(state_dict, strict=False)
@@ -833,7 +835,7 @@ if __name__ == "__main__":
 
     # ========== 7. 编译和分布式包装 ==========
     if args.use_compile == 1:
-        actor_model = torch.compile(actor_model)
+        actor_model = cast(torch.nn.Module, torch.compile(actor_model))
         Logger("torch.compile enabled")
     if dist.is_initialized():
         # freqs_cos/freqs_sin 各 rank 由 config 确定性算出，默认每步广播一次纯属浪费

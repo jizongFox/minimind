@@ -272,6 +272,7 @@ if __name__ == "__main__":
         )
 
     # ========== 5. 定义模型、应用LoRA、冻结非LoRA参数 ==========
+    model: torch.nn.Module  # 之后会被 torch.compile / DDP 包装替换
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
     apply_lora(model, rank=args.lora_rank, lora_alpha=args.lora_alpha)
 

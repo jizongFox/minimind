@@ -27,7 +27,7 @@ import torch.nn.functional as F
 import torch.distributed as dist
 from transformers import AutoTokenizer
 from contextlib import nullcontext
-from typing import Any, Optional
+from typing import Any, Optional, cast
 from jaxtyping import Float
 from torch import Tensor
 from torch import optim
@@ -533,6 +533,7 @@ if __name__ == "__main__":
     # ========== 5. 初始化模型和数据 ==========
     base_weight = args.from_weight
     # Policy模型
+    model: torch.nn.Module  # 之后会被 torch.compile / DDP 包装替换
     model, tokenizer = init_model(lm_config, base_weight, device=args.device)
     # Reference模型
     ref_model, _ = init_model(lm_config, base_weight, device=args.device)
@@ -581,7 +582,7 @@ if __name__ == "__main__":
 
     # ========== 7. 编译和分布式包装 ==========
     if args.use_compile == 1:
-        model = torch.compile(model)
+        model = cast(torch.nn.Module, torch.compile(model))
         Logger("torch.compile enabled")
     if dist.is_initialized():
         # 同 train_ppo：RoPE buffer 各 rank 一致，每步广播纯属浪费

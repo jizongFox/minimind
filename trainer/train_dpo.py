@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 from contextlib import nullcontext
-from typing import Any, Optional
+from typing import Any, Optional, cast
 from jaxtyping import Float, Int
 from torch import Tensor
 from torch import optim
@@ -366,6 +366,7 @@ if __name__ == "__main__":
         )
 
     # ========== 5. 定义模型和参考模型 ==========
+    model: torch.nn.Module  # 之后会被 torch.compile / DDP 包装替换
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
     Logger(
         f"策略模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M"
@@ -395,7 +396,7 @@ if __name__ == "__main__":
 
     # ========== 7. 编译和分布式包装 ==========
     if args.use_compile == 1:
-        model = torch.compile(model)
+        model = cast(torch.nn.Module, torch.compile(model))
         Logger("torch.compile enabled")
     if dist.is_initialized():
         model = DistributedDataParallel(model, device_ids=[local_rank])

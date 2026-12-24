@@ -9,7 +9,7 @@ import torch
 import json
 import os
 import random
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 from datasets import load_dataset, Features, Sequence, Value
 from jaxtyping import Int
 from torch import Tensor
@@ -176,8 +176,11 @@ class SFTDataset(Dataset):
             if message.get("tool_calls") and isinstance(message["tool_calls"], str):
                 message["tool_calls"] = json.loads(message["tool_calls"])
             messages.append(message)
-        return self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=False, tools=tools
+        return cast(
+            str,
+            self.tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=False, tools=tools
+            ),
         )
 
     def generate_labels(self, input_ids: list[int]) -> list[int]:
@@ -273,12 +276,18 @@ class DPODataset(Dataset):
         sample = self.samples[index]
         chosen = sample["chosen"]  # 是一个 list，里面包含若干 {role, content}
         rejected = sample["rejected"]  # 同上
-        chosen_prompt = self.tokenizer.apply_chat_template(
-            chosen, tokenize=False, add_generation_prompt=False
+        chosen_prompt = cast(
+            str,
+            self.tokenizer.apply_chat_template(
+                chosen, tokenize=False, add_generation_prompt=False
+            ),
         )
 
-        rejected_prompt = self.tokenizer.apply_chat_template(
-            rejected, tokenize=False, add_generation_prompt=False
+        rejected_prompt = cast(
+            str,
+            self.tokenizer.apply_chat_template(
+                rejected, tokenize=False, add_generation_prompt=False
+            ),
         )
         remove_empty_think = random.random() > 0.2
         chosen_prompt = post_processing_chat(
@@ -376,11 +385,14 @@ class RLAIFDataset(Dataset):
         """
         conversations = pre_processing_chat(conversations)
         use_thinking = random.random() < self.thinking_ratio
-        return self.tokenizer.apply_chat_template(
-            conversations[:-1],
-            tokenize=False,
-            open_thinking=use_thinking,
-            add_generation_prompt=True,
+        return cast(
+            str,
+            self.tokenizer.apply_chat_template(
+                conversations[:-1],
+                tokenize=False,
+                open_thinking=use_thinking,
+                add_generation_prompt=True,
+            ),
         )
 
     def __getitem__(self, index: int) -> dict[str, str]:

@@ -14,13 +14,16 @@
 
 from __future__ import annotations
 
-import math, torch, torch.nn.functional as F
-from typing import TYPE_CHECKING, Any, Optional, Union
-from torch import nn, Tensor
-from transformers.activations import ACT2FN
-from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
-from transformers.modeling_outputs import MoeCausalLMOutputWithPast
+import math
+from typing import TYPE_CHECKING, Any, Optional, Union, cast
+
+import torch
+import torch.nn.functional as F
 from jaxtyping import Float, Int
+from torch import nn, Tensor
+from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
+from transformers.activations import ACT2FN
+from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 
 # 未直接使用，但必须保留：导出的模型加载时只复制本文件直接导入的依赖（见模块说明）
 from .utils_func import precompute_freqs_cis  # noqa: F401
@@ -76,27 +79,34 @@ class MiniMindConfig(PretrainedConfig):
         self.hidden_size = hidden_size
         self.num_hidden_layers = num_hidden_layers
         self.use_moe = use_moe
-        self.dropout = kwargs.get("dropout", 0.0)
-        self.vocab_size = kwargs.get("vocab_size", 6400)
-        self.bos_token_id = kwargs.get("bos_token_id", 1)
-        self.eos_token_id = kwargs.get("eos_token_id", 2)
-        self.flash_attn = kwargs.get("flash_attn", True)
-        self.num_attention_heads = kwargs.get("num_attention_heads", 8)
-        self.num_key_value_heads = kwargs.get("num_key_value_heads", 4)
-        self.head_dim = kwargs.get(
-            "head_dim", self.hidden_size // self.num_attention_heads
+        self.dropout = cast(float, kwargs.get("dropout", 0.0))
+        self.vocab_size = cast(int, kwargs.get("vocab_size", 6400))
+        self.bos_token_id = cast(int, kwargs.get("bos_token_id", 1))
+        self.eos_token_id = cast(int, kwargs.get("eos_token_id", 2))
+        self.flash_attn = cast(bool, kwargs.get("flash_attn", True))
+        self.num_attention_heads = cast(int, kwargs.get("num_attention_heads", 8))
+        self.num_key_value_heads = cast(
+            Optional[int], kwargs.get("num_key_value_heads", 4)
         )
-        self.hidden_act = kwargs.get("hidden_act", "silu")
-        self.intermediate_size = kwargs.get(
-            "intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64
+        self.head_dim = cast(
+            int, kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
         )
-        self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
-        self.rms_norm_eps = kwargs.get("rms_norm_eps", 1e-6)
+        self.hidden_act = cast(str, kwargs.get("hidden_act", "silu"))
+        self.intermediate_size = cast(
+            int,
+            kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64),
+        )
+        self.max_position_embeddings = cast(
+            int, kwargs.get("max_position_embeddings", 32768)
+        )
+        self.rms_norm_eps = cast(float, kwargs.get("rms_norm_eps", 1e-6))
         # RoPE 基数：第 i 对维度的角频率 θ_i = rope_theta^(-2i/d)
-        self.rope_theta = kwargs.get("rope_theta", 1e6)
-        self.tie_word_embeddings = kwargs.get("tie_word_embeddings", True)
+        self.rope_theta = cast(float, kwargs.get("rope_theta", 1e6))
+        self.tie_word_embeddings = cast(bool, kwargs.get("tie_word_embeddings", True))
         # True 时按下面的 YaRN 参数缩放低频分量（见 precompute_freqs_cis）
-        self.inference_rope_scaling = kwargs.get("inference_rope_scaling", False)
+        self.inference_rope_scaling = cast(
+            bool, kwargs.get("inference_rope_scaling", False)
+        )
         self.rope_scaling = (
             {
                 "beta_fast": 32,
@@ -110,15 +120,17 @@ class MiniMindConfig(PretrainedConfig):
             else None
         )
         ### MoE specific configs (ignored if use_moe = False)
-        self.num_experts = kwargs.get("num_experts", 4)
-        self.num_experts_per_tok = kwargs.get("num_experts_per_tok", 1)
-        self.moe_intermediate_size = kwargs.get(
-            "moe_intermediate_size", self.intermediate_size
+        self.num_experts = cast(int, kwargs.get("num_experts", 4))
+        self.num_experts_per_tok = cast(int, kwargs.get("num_experts_per_tok", 1))
+        self.moe_intermediate_size = cast(
+            int, kwargs.get("moe_intermediate_size", self.intermediate_size)
         )
         # True：每 token 专家数 > 1 时把 top-k 权重归一到和为 1；等于 1 时前向权重恒为 1（直通估计）
-        self.norm_topk_prob = kwargs.get("norm_topk_prob", True)
+        self.norm_topk_prob = cast(bool, kwargs.get("norm_topk_prob", True))
         # MoE 负载均衡辅助损失系数 λ（见 MOEFeedForward.forward）
-        self.router_aux_loss_coef = kwargs.get("router_aux_loss_coef", 5e-4)
+        self.router_aux_loss_coef = cast(
+            float, kwargs.get("router_aux_loss_coef", 5e-4)
+        )
 
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
@@ -545,9 +557,9 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                 else None
             )
             logits = (
-                outputs.logits[:, -1] / temperature
+                cast(Tensor, outputs.logits)[:, -1] / temperature
                 if do_sample
-                else outputs.logits[:, -1]
+                else cast(Tensor, outputs.logits)[:, -1]
             )  # z: [B·n, V]
             if repetition_penalty != 1.0:
                 for i in range(input_ids.shape[0]):

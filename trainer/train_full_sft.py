@@ -17,7 +17,7 @@ import warnings
 import torch
 import torch.distributed as dist
 from contextlib import nullcontext
-from typing import Any, Optional
+from typing import Any, Optional, cast
 from torch import optim, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -273,6 +273,7 @@ if __name__ == "__main__":
         )
 
     # ========== 5. 定义模型、数据、优化器 ==========
+    model: torch.nn.Module  # 之后会被 torch.compile / DDP 包装替换
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
     train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
@@ -291,7 +292,7 @@ if __name__ == "__main__":
 
     # ========== 7. 编译和分布式包装 ==========
     if args.use_compile == 1:
-        model = torch.compile(model)
+        model = cast(torch.nn.Module, torch.compile(model))
         Logger("torch.compile enabled")
     if dist.is_initialized():
         model = DistributedDataParallel(model, device_ids=[local_rank])

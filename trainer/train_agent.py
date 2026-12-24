@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 from contextlib import nullcontext
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, cast
 from jaxtyping import Float
 from torch import Tensor
 from torch import optim
@@ -347,12 +347,15 @@ def rollout_single(
     final_context = ""
     unfinished = False
     for turn in range(max_turns):
-        context = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            tools=tools,
-            open_thinking=open_thinking,
+        context = cast(
+            str,
+            tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                tools=tools,
+                open_thinking=open_thinking,
+            ),
         )
         if prompt_ids is None:
             prompt_ids = tokenizer(context, add_special_tokens=False)["input_ids"]
@@ -397,12 +400,15 @@ def rollout_single(
         # 用占位符切出模板在本轮 assistant 内容之后追加的文本（结束符、tool_response、下一个生成前缀），单独分词后接上
         marker = f"<|agent_observation_{id(messages)}_{len(response_ids)}|>"
         assistant_message["content"] += marker
-        marked_context = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=not unfinished,
-            tools=tools,
-            open_thinking=open_thinking,
+        marked_context = cast(
+            str,
+            tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=not unfinished,
+                tools=tools,
+                open_thinking=open_thinking,
+            ),
         )
         assistant_message["content"] = new_text
         _, found, observation = marked_context.partition(marker)
@@ -418,12 +424,15 @@ def rollout_single(
             and obs_delta[:1] == [tokenizer.eos_token_id]
         ):
             obs_delta = obs_delta[1:]
-        observe_context = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=not unfinished,
-            tools=tools,
-            open_thinking=open_thinking,
+        observe_context = cast(
+            str,
+            tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=not unfinished,
+                tools=tools,
+                open_thinking=open_thinking,
+            ),
         )
         response_ids.extend(obs_delta)
         # 观察 token 不参与 loss
@@ -721,8 +730,11 @@ def rl_train_epoch(
             )
 
         prompts = [
-            tokenizer.apply_chat_template(
-                m, tokenize=False, add_generation_prompt=True, tools=t
+            cast(
+                str,
+                tokenizer.apply_chat_template(
+                    m, tokenize=False, add_generation_prompt=True, tools=t
+                ),
             )
             for m, t in zip(messages_batch, tools_batch)
         ]
@@ -747,7 +759,7 @@ def rl_train_epoch(
         seq_lens = torch.tensor(
             [len(ids) for ids, _, _, _ in packed_samples], device=args.device
         )
-        max_len = seq_lens.max().item()
+        max_len = cast(int, seq_lens.max().item())
         input_ids = torch.tensor(
             [
                 ids + [tokenizer.pad_token_id] * (max_len - len(ids))
@@ -1116,6 +1128,7 @@ if __name__ == "__main__":
             resume=resume,
         )
 
+    model: torch.nn.Module  # 之后会被 torch.compile / DDP 包装替换
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
 
     ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
@@ -1171,7 +1184,7 @@ if __name__ == "__main__":
         start_step = ckp_data.get("step", 0)
 
     if args.use_compile == 1:
-        model = torch.compile(model)
+        model = cast(torch.nn.Module, torch.compile(model))
         Logger("torch.compile enabled")
     if dist.is_initialized():
         # 同 train_ppo：RoPE buffer 各 rank 一致，每步广播纯属浪费

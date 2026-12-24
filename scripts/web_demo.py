@@ -570,7 +570,10 @@ def main() -> None:
         st.session_state.chat_messages = st.session_state.chat_messages[
             -(st.session_state.history_chat_num + 1) :
         ]
-        template_kwargs = {"tokenize": False, "add_generation_prompt": True}
+        template_kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": True,
+        }
         if st.session_state.get("enable_thinking", False):
             template_kwargs["open_thinking"] = True
         if tools:
