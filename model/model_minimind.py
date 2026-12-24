@@ -10,6 +10,7 @@
 它们直接导入 jaxtyping，因此使用导出模型的环境必须安装 jaxtyping。
 注解全部延迟求值（PEP 563）。形状注解仅作说明和静态阅读用，运行时不检查。
 """
+
 from __future__ import annotations
 
 import math, torch, torch.nn.functional as F
@@ -28,9 +29,14 @@ if TYPE_CHECKING:
     from transformers.generation.streamers import BaseStreamer
 
     # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
-    PastKeyValue = tuple[Float[Tensor, "batch past kv_heads head_dim"], Float[Tensor, "batch past kv_heads head_dim"]]
+    PastKeyValue = tuple[
+        Float[Tensor, "batch past kv_heads head_dim"],
+        Float[Tensor, "batch past kv_heads head_dim"],
+    ]
     PresentKeyValue = tuple[
-        Float[Tensor, "batch total kv_heads head_dim"], Float[Tensor, "batch total kv_heads head_dim"]]
+        Float[Tensor, "batch total kv_heads head_dim"],
+        Float[Tensor, "batch total kv_heads head_dim"],
+    ]
 
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
@@ -50,8 +56,13 @@ class MiniMindConfig(PretrainedConfig):
 
     model_type = "minimind"
 
-    def __init__(self, hidden_size: int = 768, num_hidden_layers: int = 8, use_moe: bool = False,
-                 **kwargs: Any) -> None:
+    def __init__(
+        self,
+        hidden_size: int = 768,
+        num_hidden_layers: int = 8,
+        use_moe: bool = False,
+        **kwargs: Any,
+    ) -> None:
         """
         Args:
             hidden_size: 隐藏层维度 H。
@@ -70,9 +81,13 @@ class MiniMindConfig(PretrainedConfig):
         self.flash_attn = kwargs.get("flash_attn", True)
         self.num_attention_heads = kwargs.get("num_attention_heads", 8)
         self.num_key_value_heads = kwargs.get("num_key_value_heads", 4)
-        self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
-        self.hidden_act = kwargs.get("hidden_act", 'silu')
-        self.intermediate_size = kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64)
+        self.head_dim = kwargs.get(
+            "head_dim", self.hidden_size // self.num_attention_heads
+        )
+        self.hidden_act = kwargs.get("hidden_act", "silu")
+        self.intermediate_size = kwargs.get(
+            "intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64
+        )
         self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
         self.rms_norm_eps = kwargs.get("rms_norm_eps", 1e-6)
         # RoPE 基数：第 i 对维度的角频率 θ_i = rope_theta^(-2i/d)
@@ -80,12 +95,24 @@ class MiniMindConfig(PretrainedConfig):
         self.tie_word_embeddings = kwargs.get("tie_word_embeddings", True)
         # True 时按下面的 YaRN 参数缩放低频分量（见 precompute_freqs_cis）
         self.inference_rope_scaling = kwargs.get("inference_rope_scaling", False)
-        self.rope_scaling = {"beta_fast": 32, "beta_slow": 1, "factor": 16, "original_max_position_embeddings": 2048,
-                             "attention_factor": 1.0, "type": "yarn"} if self.inference_rope_scaling else None
+        self.rope_scaling = (
+            {
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "factor": 16,
+                "original_max_position_embeddings": 2048,
+                "attention_factor": 1.0,
+                "type": "yarn",
+            }
+            if self.inference_rope_scaling
+            else None
+        )
         ### MoE specific configs (ignored if use_moe = False)
         self.num_experts = kwargs.get("num_experts", 4)
         self.num_experts_per_tok = kwargs.get("num_experts_per_tok", 1)
-        self.moe_intermediate_size = kwargs.get("moe_intermediate_size", self.intermediate_size)
+        self.moe_intermediate_size = kwargs.get(
+            "moe_intermediate_size", self.intermediate_size
+        )
         # True：每 token 专家数 > 1 时把 top-k 权重归一到和为 1；等于 1 时前向权重恒为 1（直通估计）
         self.norm_topk_prob = kwargs.get("norm_topk_prob", True)
         # MoE 负载均衡辅助损失系数 λ（见 MOEFeedForward.forward）
@@ -105,7 +132,9 @@ class FeedForward(nn.Module):
     W_gate、W_up: H → I；W_down: I → H；均无偏置。σ = ACT2FN[config.hidden_act]。
     """
 
-    def __init__(self, config: MiniMindConfig, intermediate_size: Optional[int] = None) -> None:
+    def __init__(
+        self, config: MiniMindConfig, intermediate_size: Optional[int] = None
+    ) -> None:
         """intermediate_size 为 None（或 0）时用 config.intermediate_size；MoE 专家传入 moe_intermediate_size。"""
         super().__init__()
         intermediate_size = intermediate_size or config.intermediate_size
@@ -114,7 +143,9 @@ class FeedForward(nn.Module):
         self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
 
-    def forward(self, x: Float[Tensor, "*batch hidden"]) -> Float[Tensor, "*batch hidden"]:
+    def forward(
+        self, x: Float[Tensor, "*batch hidden"]
+    ) -> Float[Tensor, "*batch hidden"]:
         """x: [..., H] → [..., H]，中间结果为 [..., I]。在 MoE 中以 [n, H] 调用。"""
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
@@ -134,10 +165,16 @@ class MOEFeedForward(nn.Module):
         self.config = config
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
         self.experts = nn.ModuleList(
-            [FeedForward(config, intermediate_size=config.moe_intermediate_size) for _ in range(config.num_experts)])
+            [
+                FeedForward(config, intermediate_size=config.moe_intermediate_size)
+                for _ in range(config.num_experts)
+            ]
+        )
         self.act_fn = ACT2FN[config.hidden_act]
 
-    def forward(self, x: Float[Tensor, "batch seq hidden"]) -> Float[Tensor, "batch seq hidden"]:
+    def forward(
+        self, x: Float[Tensor, "batch seq hidden"]
+    ) -> Float[Tensor, "batch seq hidden"]:
         """
         专家权重 w:
             norm_topk_prob 且 K > 1:  w_e = p_e / (Σ_{top-K} p + 1e-20)
@@ -153,23 +190,40 @@ class MOEFeedForward(nn.Module):
         batch_size, seq_len, hidden_dim = x.shape
         x_flat = x.view(-1, hidden_dim)  # [n, H]，n = B·T
         scores = F.softmax(self.gate(x_flat), dim=-1)  # p: [n, E]
-        topk_weight, topk_idx = torch.topk(scores, k=self.config.num_experts_per_tok, dim=-1, sorted=False)  # 各 [n, K]
+        topk_weight, topk_idx = torch.topk(
+            scores, k=self.config.num_experts_per_tok, dim=-1, sorted=False
+        )  # 各 [n, K]
         if self.config.norm_topk_prob:
             if self.config.num_experts_per_tok > 1:
-                topk_weight = topk_weight / (topk_weight.sum(dim=-1, keepdim=True) + 1e-20)
+                topk_weight = topk_weight / (
+                    topk_weight.sum(dim=-1, keepdim=True) + 1e-20
+                )
             else:
                 # w = p_top - stop_grad(p_top) + 1：前向恒为 1，反向 ∂w/∂θ = ∂p_top/∂θ。
                 # p_top 由 x.detach() 重新计算，所以这条梯度只到路由器权重，不回传给 x
-                top1 = torch.topk(F.softmax(self.gate(x_flat.detach()), dim=-1), k=1, dim=-1, sorted=False)[0]
-                topk_weight = top1 - top1.detach() + 1.0  # k=1: 1.0 forward on purpose, gradient via straight-through
+                top1 = torch.topk(
+                    F.softmax(self.gate(x_flat.detach()), dim=-1),
+                    k=1,
+                    dim=-1,
+                    sorted=False,
+                )[0]
+                topk_weight = (
+                    top1 - top1.detach() + 1.0
+                )  # k=1: 1.0 forward on purpose, gradient via straight-through
         y = torch.zeros_like(x_flat)  # [n, H]
         for i, expert in enumerate(self.experts):
-            mask = (topk_idx == i)  # [n, K]，每行至多一个 True
+            mask = topk_idx == i  # [n, K]，每行至多一个 True
             if mask.any():
-                token_idx = mask.any(dim=-1).nonzero().flatten()  # 路由到专家 i 的 token 下标: [n_i]
-                weight = topk_weight[mask].view(-1, 1)  # [n_i, 1]；按行优先取出，顺序与 token_idx 一致
+                token_idx = (
+                    mask.any(dim=-1).nonzero().flatten()
+                )  # 路由到专家 i 的 token 下标: [n_i]
+                weight = topk_weight[mask].view(
+                    -1, 1
+                )  # [n_i, 1]；按行优先取出，顺序与 token_idx 一致
                 # y[token_idx] += w · FFN_i(x[token_idx])
-                y.index_add_(0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype))
+                y.index_add_(
+                    0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype)
+                )
             elif self.training:
                 # 本批没有 token 选中专家 i：加 0·Σθ_i 让它仍在计算图里（DDP 要求参数都参与反向）。
                 # 这样其梯度是全零张量而非 None，AdamW 仍会对它做权重衰减和动量更新
@@ -180,8 +234,14 @@ class MOEFeedForward(nn.Module):
             # 完全均衡时为 λ·K；K = 1 且全部集中到一个专家时为 λ·E。
             # f 来自离散下标、没有梯度，梯度只经 p̄ 回到路由器和 x
             # NOTE(review): 这里没有用 attention_mask，padding token 也计入负载均衡统计。
-            load = F.one_hot(topk_idx, self.config.num_experts).float().mean(0)  # [K, E]，对 K 求和即 f
-            self.aux_loss = (load * scores.mean(0)).sum() * self.config.num_experts * self.config.router_aux_loss_coef
+            load = (
+                F.one_hot(topk_idx, self.config.num_experts).float().mean(0)
+            )  # [K, E]，对 K 求和即 f
+            self.aux_loss = (
+                (load * scores.mean(0)).sum()
+                * self.config.num_experts
+                * self.config.router_aux_loss_coef
+            )
         else:
             self.aux_loss = scores.new_zeros(1).squeeze()  # 评估时或 λ = 0：标量 0
         return y.view(batch_size, seq_len, hidden_dim)
@@ -190,8 +250,8 @@ class MOEFeedForward(nn.Module):
 class MiniMindBlock(nn.Module):
     """Pre-Norm Transformer 层:
 
-        h = x + Attn(RMSNorm(x))
-        y = h + FFN(RMSNorm(h))        # FFN 为 FeedForward 或 MOEFeedForward
+    h = x + Attn(RMSNorm(x))
+    y = h + FFN(RMSNorm(h))        # FFN 为 FeedForward 或 MOEFeedForward
     """
 
     def __init__(self, layer_id: int, config: MiniMindConfig) -> None:
@@ -207,20 +267,34 @@ class MiniMindBlock(nn.Module):
             flash_attn=config.flash_attn,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
         self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
-    def forward(self, hidden_states: Float[Tensor, "batch seq hidden"],
-                position_embeddings: tuple[Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]],
-                past_key_value: Optional[PastKeyValue] = None, use_cache: bool = False,
-                attention_mask: Optional[Int[Tensor, "batch total"]] = None, ) -> tuple[
-        Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
+    def forward(
+        self,
+        hidden_states: Float[Tensor, "batch seq hidden"],
+        position_embeddings: tuple[
+            Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]
+        ],
+        past_key_value: Optional[PastKeyValue] = None,
+        use_cache: bool = False,
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+    ) -> tuple[Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
         """参数含义同 Attention.forward。返回 ([B, T, H], present_key_value)，不原地修改输入。"""
         residual = hidden_states
-        hidden_states, present_key_value = self.self_attn(self.input_layernorm(hidden_states), position_embeddings,
-                                                          past_key_value, use_cache, attention_mask)
+        hidden_states, present_key_value = self.self_attn(
+            self.input_layernorm(hidden_states),
+            position_embeddings,
+            past_key_value,
+            use_cache,
+            attention_mask,
+        )
         hidden_states += residual  # 原地加在注意力输出上: h = x + Attn(norm(x))
-        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))  # h + FFN(norm(h))
+        hidden_states = hidden_states + self.mlp(
+            self.post_attention_layernorm(hidden_states)
+        )  # h + FFN(norm(h))
         return hidden_states, present_key_value
 
 
@@ -234,20 +308,37 @@ class MiniMindModel(nn.Module):
         """按 config 建立词嵌入 [V, H]、各层和 RoPE 表。"""
         super().__init__()
         self.config = config
-        self.vocab_size, self.num_hidden_layers = config.vocab_size, config.num_hidden_layers
+        self.vocab_size, self.num_hidden_layers = (
+            config.vocab_size,
+            config.num_hidden_layers,
+        )
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.dropout = nn.Dropout(config.dropout)
-        self.layers = nn.ModuleList([MiniMindBlock(l, config) for l in range(self.num_hidden_layers)])
+        self.layers = nn.ModuleList(
+            [MiniMindBlock(l, config) for l in range(self.num_hidden_layers)]
+        )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        freqs_cos, freqs_sin = precompute_freqs_cis(dim=config.head_dim, end=config.max_position_embeddings,
-                                                    rope_base=config.rope_theta, rope_scaling=config.rope_scaling)
+        freqs_cos, freqs_sin = precompute_freqs_cis(
+            dim=config.head_dim,
+            end=config.max_position_embeddings,
+            rope_base=config.rope_theta,
+            rope_scaling=config.rope_scaling,
+        )
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
-    def forward(self, input_ids: Int[Tensor, "batch seq"], attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-                past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None, use_cache: bool = False,
-                **kwargs: Any, ) -> tuple[
-        Float[Tensor, "batch seq hidden"], list[Optional[PresentKeyValue]], Float[Tensor, ""]]:
+    def forward(
+        self,
+        input_ids: Int[Tensor, "batch seq"],
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+        past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
+        use_cache: bool = False,
+        **kwargs: Any,
+    ) -> tuple[
+        Float[Tensor, "batch seq hidden"],
+        list[Optional[PresentKeyValue]],
+        Float[Tensor, ""],
+    ]:
         """
         Args:
             input_ids: [B, T] token id（使用缓存时只传新 token）。
@@ -264,28 +355,44 @@ class MiniMindModel(nn.Module):
                 aux_loss: 标量，各 MoE 层 aux_loss 之和（非 MoE 时为 0）。
         """
         batch_size, seq_length = input_ids.shape
-        if hasattr(past_key_values, 'layers'): past_key_values = None
+        if hasattr(past_key_values, "layers"):
+            past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
-        start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0  # P
+        start_pos = (
+            past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
+        )  # P
         hidden_states = self.dropout(self.embed_tokens(input_ids))  # [B, T, H]
         # Recompute RoPE buffers lost during meta-device init (transformers>=5.x)
         if self.freqs_cos[0, 0] == 0:
-            freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.config.head_dim,
-                                                        end=self.config.max_position_embeddings,
-                                                        rope_base=self.config.rope_theta,
-                                                        rope_scaling=self.config.rope_scaling)
-            self.freqs_cos, self.freqs_sin = freqs_cos.to(hidden_states.device), freqs_sin.to(hidden_states.device)
+            freqs_cos, freqs_sin = precompute_freqs_cis(
+                dim=self.config.head_dim,
+                end=self.config.max_position_embeddings,
+                rope_base=self.config.rope_theta,
+                rope_scaling=self.config.rope_scaling,
+            )
+            self.freqs_cos, self.freqs_sin = freqs_cos.to(
+                hidden_states.device
+            ), freqs_sin.to(hidden_states.device)
         # 绝对位置 P..P+T-1 对应的行，各 [T, d]；要求 P + T ≤ max_position_embeddings
-        position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length],
-                               self.freqs_sin[start_pos:start_pos + seq_length])
+        position_embeddings = (
+            self.freqs_cos[start_pos : start_pos + seq_length],
+            self.freqs_sin[start_pos : start_pos + seq_length],
+        )
         presents = []
         for layer, past_key_value in zip(self.layers, past_key_values):
-            hidden_states, present = layer(hidden_states, position_embeddings, past_key_value=past_key_value,
-                                           use_cache=use_cache, attention_mask=attention_mask)
+            hidden_states, present = layer(
+                hidden_states,
+                position_embeddings,
+                past_key_value=past_key_value,
+                use_cache=use_cache,
+                attention_mask=attention_mask,
+            )
             presents.append(present)
         hidden_states = self.norm(hidden_states)
-        aux_loss = sum([l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)],
-                       hidden_states.new_zeros(1).squeeze())
+        aux_loss = sum(
+            [l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)],
+            hidden_states.new_zeros(1).squeeze(),
+        )
         return hidden_states, presents, aux_loss
 
 
@@ -303,14 +410,23 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         self.config = config or MiniMindConfig()
         super().__init__(self.config)
         self.model = MiniMindModel(self.config)
-        self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
-        if self.config.tie_word_embeddings: self.model.embed_tokens.weight = self.lm_head.weight
+        self.lm_head = nn.Linear(
+            self.config.hidden_size, self.config.vocab_size, bias=False
+        )
+        if self.config.tie_word_embeddings:
+            self.model.embed_tokens.weight = self.lm_head.weight
         self.post_init()
 
-    def forward(self, input_ids: Int[Tensor, "batch seq"], attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-                past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None, use_cache: bool = False,
-                logits_to_keep: Union[int, Int[Tensor, " keep"]] = 0, labels: Optional[Int[Tensor, "batch seq"]] = None,
-                **kwargs: Any, ) -> MoeCausalLMOutputWithPast:
+    def forward(
+        self,
+        input_ids: Int[Tensor, "batch seq"],
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+        past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
+        use_cache: bool = False,
+        logits_to_keep: Union[int, Int[Tensor, " keep"]] = 0,
+        labels: Optional[Int[Tensor, "batch seq"]] = None,
+        **kwargs: Any,
+    ) -> MoeCausalLMOutputWithPast:
         """
         Args:
             input_ids, attention_mask, past_key_values, use_cache: 见 MiniMindModel.forward。
@@ -328,27 +444,52 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                 past_key_values: 长度等于层数的列表。
                 hidden_states: 最后一层归一化输出 [B, T, H]（不是 HF 惯例的逐层元组）。
         """
-        hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache,
-                                                              **kwargs)
+        hidden_states, past_key_values, aux_loss = self.model(
+            input_ids, attention_mask, past_key_values, use_cache, **kwargs
+        )
         # logits_to_keep = n → slice(-n, None)；n = 0 时即 slice(0, None)，保留全部
-        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        slice_indices = (
+            slice(-logits_to_keep, None)
+            if isinstance(logits_to_keep, int)
+            else logits_to_keep
+        )
         logits = self.lm_head(hidden_states[:, slice_indices, :])  # [B, keep, V]
         loss = None
         if labels is not None:
             # 错位对齐: logits[:, t] 对应 labels[:, t+1]
-            x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()  # [B, T-1, V]，[B, T-1]
-            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
-        return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values,
-                                         hidden_states=hidden_states)
+            x, y = (
+                logits[..., :-1, :].contiguous(),
+                labels[..., 1:].contiguous(),
+            )  # [B, T-1, V]，[B, T-1]
+            loss = F.cross_entropy(
+                x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100
+            )
+        return MoeCausalLMOutputWithPast(
+            loss=loss,
+            aux_loss=aux_loss,
+            logits=logits,
+            past_key_values=past_key_values,
+            hidden_states=hidden_states,
+        )
 
     # https://github.com/jingyaogong/minimind/discussions/611
     @torch.inference_mode()
-    def generate(self, inputs: Optional[Int[Tensor, "batch prompt"]] = None,
-                 attention_mask: Optional[Int[Tensor, "batch prompt"]] = None, max_new_tokens: int = 8192,
-                 temperature: float = 0.85, top_p: float = 0.85, top_k: int = 50, eos_token_id: Optional[int] = 2,
-                 streamer: Optional[BaseStreamer] = None, use_cache: bool = True, num_return_sequences: int = 1,
-                 do_sample: bool = True, repetition_penalty: float = 1.0, **kwargs: Any, ) -> Union[
-        Int[Tensor, "rows total"], dict[str, Any]]:
+    def generate(
+        self,
+        inputs: Optional[Int[Tensor, "batch prompt"]] = None,
+        attention_mask: Optional[Int[Tensor, "batch prompt"]] = None,
+        max_new_tokens: int = 8192,
+        temperature: float = 0.85,
+        top_p: float = 0.85,
+        top_k: int = 50,
+        eos_token_id: Optional[int] = 2,
+        streamer: Optional[BaseStreamer] = None,
+        use_cache: bool = True,
+        num_return_sequences: int = 1,
+        do_sample: bool = True,
+        repetition_penalty: float = 1.0,
+        **kwargs: Any,
+    ) -> Union[Int[Tensor, "rows total"], dict[str, Any]]:
         """自回归生成（覆盖 GenerationMixin.generate，只实现下列参数）。
 
         每一步: z = 末位置 logits / temperature → 重复惩罚 → top-k → top-p → 采样或贪心。
@@ -377,48 +518,95 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         Raises:
             ValueError: do_sample=True 且 temperature 不是有限正数。
         """
-        if do_sample and not 0 < temperature < math.inf: raise ValueError(
-            "Sampling temperature must be finite and positive")
+        if do_sample and not 0 < temperature < math.inf:
+            raise ValueError("Sampling temperature must be finite and positive")
         # NOTE(review): repeat 得到 b0,b1,b0,b1，而 HF generate 是 b0,b0,b1,b1（已实测）；
         #              按 HF 顺序解析多条结果会对错样本。
         input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
-        attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
+        attention_mask = (
+            attention_mask.repeat(num_return_sequences, 1)
+            if attention_mask is not None
+            else None
+        )
         past_key_values = kwargs.pop("past_key_values", None)
-        finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)  # 各行是否已出 EOS
-        if streamer: streamer.put(input_ids.cpu())
+        finished = torch.zeros(
+            input_ids.shape[0], dtype=torch.bool, device=input_ids.device
+        )  # 各行是否已出 EOS
+        if streamer:
+            streamer.put(input_ids.cpu())
         for _ in range(max_new_tokens):
-            past_len = past_key_values[0][0].shape[1] if past_key_values else 0  # 缓存覆盖的长度
-            outputs = self.forward(input_ids[:, past_len:], attention_mask, past_key_values, use_cache=use_cache,
-                                   **kwargs)  # 只喂缓存之后的 token
+            past_len = (
+                past_key_values[0][0].shape[1] if past_key_values else 0
+            )  # 缓存覆盖的长度
+            outputs = self.forward(
+                input_ids[:, past_len:],
+                attention_mask,
+                past_key_values,
+                use_cache=use_cache,
+                **kwargs,
+            )  # 只喂缓存之后的 token
             # 为即将生成的 token 追加一列 1，使下一步的掩码长度等于 L
-            attention_mask = torch.cat([attention_mask, attention_mask.new_ones(attention_mask.shape[0], 1)],
-                                       -1) if attention_mask is not None else None
-            logits = outputs.logits[:, -1] / temperature if do_sample else outputs.logits[:, -1]  # z: [B·n, V]
+            attention_mask = (
+                torch.cat(
+                    [
+                        attention_mask,
+                        attention_mask.new_ones(attention_mask.shape[0], 1),
+                    ],
+                    -1,
+                )
+                if attention_mask is not None
+                else None
+            )
+            logits = (
+                outputs.logits[:, -1] / temperature
+                if do_sample
+                else outputs.logits[:, -1]
+            )  # z: [B·n, V]
             if repetition_penalty != 1.0:
                 for i in range(input_ids.shape[0]):
-                    seen = torch.unique(input_ids[i]);
-                    score = logits[i, seen];
-                    logits[i, seen] = torch.where(score > 0, score / repetition_penalty, score * repetition_penalty)
+                    seen = torch.unique(input_ids[i])
+                    score = logits[i, seen]
+                    logits[i, seen] = torch.where(
+                        score > 0,
+                        score / repetition_penalty,
+                        score * repetition_penalty,
+                    )
             if do_sample and top_k > 0:
                 # 小于第 top_k 大 logit 的置 -inf（与之并列的保留）
-                logits[logits < torch.topk(logits, top_k)[0][..., -1, None]] = -float('inf')
+                logits[logits < torch.topk(logits, top_k)[0][..., -1, None]] = -float(
+                    "inf"
+                )
             if do_sample and top_p < 1.0:
                 sorted_logits, sorted_indices = torch.sort(logits, descending=True)
                 # mask[j]: 概率降序前 j+1 项累计 > top_p。右移一位后，使累计首次超过阈值的
                 # 那个 token 仍被保留；再按 sorted_indices 写回词表原顺序
-                mask = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
-                logits[mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))] = -float('inf')
-            next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1) if do_sample else torch.argmax(
-                logits, dim=-1, keepdim=True)  # [B·n, 1]
-            if eos_token_id is not None: next_token = torch.where(finished.unsqueeze(-1),
-                                                                  next_token.new_full((next_token.shape[0], 1),
-                                                                                      eos_token_id), next_token)
+                mask = (
+                    torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                )
+                logits[
+                    mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))
+                ] = -float("inf")
+            next_token = (
+                torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1)
+                if do_sample
+                else torch.argmax(logits, dim=-1, keepdim=True)
+            )  # [B·n, 1]
+            if eos_token_id is not None:
+                next_token = torch.where(
+                    finished.unsqueeze(-1),
+                    next_token.new_full((next_token.shape[0], 1), eos_token_id),
+                    next_token,
+                )
             input_ids = torch.cat([input_ids, next_token], dim=-1)
             past_key_values = outputs.past_key_values if use_cache else None
-            if streamer: streamer.put(next_token.cpu())
+            if streamer:
+                streamer.put(next_token.cpu())
             if eos_token_id is not None:
                 finished |= next_token.squeeze(-1).eq(eos_token_id)
-                if finished.all(): break
-        if streamer: streamer.end()
-        if kwargs.get("return_kv"): return {'generated_ids': input_ids, 'past_kv': past_key_values}
+                if finished.all():
+                    break
+        if streamer:
+            streamer.end()
+        if kwargs.get("return_kv"):
+            return {"generated_ids": input_ids, "past_kv": past_key_values}
         return input_ids

@@ -12,9 +12,14 @@ from .utils_func import apply_rotary_pos_emb, repeat_kv
 
 if TYPE_CHECKING:
     # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
-    PastKeyValue = tuple[Float[Tensor, "batch past kv_heads head_dim"], Float[Tensor, "batch past kv_heads head_dim"]]
+    PastKeyValue = tuple[
+        Float[Tensor, "batch past kv_heads head_dim"],
+        Float[Tensor, "batch past kv_heads head_dim"],
+    ]
     PresentKeyValue = tuple[
-        Float[Tensor, "batch total kv_heads head_dim"], Float[Tensor, "batch total kv_heads head_dim"]]
+        Float[Tensor, "batch total kv_heads head_dim"],
+        Float[Tensor, "batch total kv_heads head_dim"],
+    ]
 
 
 class RMSNorm(torch.nn.Module):
@@ -62,15 +67,15 @@ class Attention(nn.Module):
     """
 
     def __init__(
-            self,
-            *,
-            hidden_size: int,
-            num_attention_heads: int,
-            num_key_value_heads: Optional[int],
-            head_dim: int,
-            rms_norm_eps: float,
-            dropout: float,
-            flash_attn: bool,
+        self,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: Optional[int],
+        head_dim: int,
+        rms_norm_eps: float,
+        dropout: float,
+        flash_attn: bool,
     ) -> None:
         """
         Args:
@@ -84,29 +89,46 @@ class Attention(nn.Module):
             flash_attn: 是否允许走 scaled_dot_product_attention 快速路径。
         """
         super().__init__()
-        self.num_key_value_heads = num_attention_heads if num_key_value_heads is None else num_key_value_heads
+        self.num_key_value_heads = (
+            num_attention_heads if num_key_value_heads is None else num_key_value_heads
+        )
         self.n_local_heads = num_attention_heads
         self.n_local_kv_heads = self.num_key_value_heads
         self.n_rep = self.n_local_heads // self.n_local_kv_heads
         self.head_dim = head_dim
         self.is_causal = True
-        self.q_proj = nn.Linear(hidden_size, num_attention_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
-        self.o_proj = nn.Linear(num_attention_heads * self.head_dim, hidden_size, bias=False)
+        self.q_proj = nn.Linear(
+            hidden_size, num_attention_heads * self.head_dim, bias=False
+        )
+        self.k_proj = nn.Linear(
+            hidden_size, self.num_key_value_heads * self.head_dim, bias=False
+        )
+        self.v_proj = nn.Linear(
+            hidden_size, self.num_key_value_heads * self.head_dim, bias=False
+        )
+        self.o_proj = nn.Linear(
+            num_attention_heads * self.head_dim, hidden_size, bias=False
+        )
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.attn_dropout = nn.Dropout(dropout)
         self.resid_dropout = nn.Dropout(dropout)
         self.dropout = dropout
         # 是否允许走 PyTorch 的 scaled_dot_product_attention 快速路径
-        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and flash_attn
+        self.flash = (
+            hasattr(torch.nn.functional, "scaled_dot_product_attention") and flash_attn
+        )
 
-    def forward(self, x: Float[Tensor, "batch seq hidden"],
-                position_embeddings: tuple[Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]],
-                past_key_value: Optional[PastKeyValue] = None, use_cache: bool = False,
-                attention_mask: Optional[Int[Tensor, "batch total"]] = None, ) -> tuple[
-        Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
+    def forward(
+        self,
+        x: Float[Tensor, "batch seq hidden"],
+        position_embeddings: tuple[
+            Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]
+        ],
+        past_key_value: Optional[PastKeyValue] = None,
+        use_cache: bool = False,
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+    ) -> tuple[Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
         """
         Args:
             x: [B, T, H]，本次要计算的位置（用缓存逐 token 生成时 T = 1）。
@@ -120,7 +142,11 @@ class Attention(nn.Module):
             （复制 KV 头之前），use_cache=False 时为 None。
         """
         bsz, seq_len, _ = x.shape
-        xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)  # [B, T, h·d]，[B, T, h_kv·d] ×2
+        xq, xk, xv = (
+            self.q_proj(x),
+            self.k_proj(x),
+            self.v_proj(x),
+        )  # [B, T, h·d]，[B, T, h_kv·d] ×2
         xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
         xk = xk.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
         xv = xv.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
@@ -133,24 +159,44 @@ class Attention(nn.Module):
             xv = torch.cat([past_key_value[1], xv], dim=1)
         past_kv = (xk, xv) if use_cache else None
         # 换成 [B, 头, 时间, d]；k、v 先把 h_kv 个头复制成 h 个
-        xq, xk, xv = (xq.transpose(1, 2), repeat_kv(xk, self.n_rep).transpose(1, 2),
-                      repeat_kv(xv, self.n_rep).transpose(1, 2))
+        xq, xk, xv = (
+            xq.transpose(1, 2),
+            repeat_kv(xk, self.n_rep).transpose(1, 2),
+            repeat_kv(xv, self.n_rep).transpose(1, 2),
+        )
         # 快速路径条件：无缓存（L = T，因果掩码是方阵）、T > 1、且没有任何被屏蔽的 token
-        if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (
-                attention_mask is None or torch.all(attention_mask == 1)):
-            output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=self.dropout if self.training else 0.0,
-                                                    is_causal=self.is_causal)
+        if (
+            self.flash
+            and (seq_len > 1)
+            and (not self.is_causal or past_key_value is None)
+            and (attention_mask is None or torch.all(attention_mask == 1))
+        ):
+            output = F.scaled_dot_product_attention(
+                xq,
+                xk,
+                xv,
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=self.is_causal,
+            )
         else:
             # scores = q kᵀ / √d: [B, h, T, L]，float32
             scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
             # 因果掩码只需加在最后 T 列（本次位置之间）：严格上三角置 -inf；前 P 列是过去，全部可见
-            if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"),
-                                                                        device=scores.device).triu(1)
+            if self.is_causal:
+                scores[:, :, :, -seq_len:] += torch.full(
+                    (seq_len, seq_len), float("-inf"), device=scores.device
+                ).triu(1)
             # padding 掩码 [B, L] → [B, 1, 1, L]，屏蔽处加 -1e9。可见列全被屏蔽的查询（左侧 padding 位置）
             # 会退化为均匀权重而不是 NaN，其输出应由下游的 mask 丢弃
-            if attention_mask is not None: scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(
-                2)) * -1e9
-            output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv  # [B, h, T, d]
-        output = output.transpose(1, 2).reshape(bsz, seq_len, -1)  # 拼接各头: [B, T, h·d]
+            if attention_mask is not None:
+                scores += (
+                    1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)
+                ) * -1e9
+            output = (
+                self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
+            )  # [B, h, T, d]
+        output = output.transpose(1, 2).reshape(
+            bsz, seq_len, -1
+        )  # 拼接各头: [B, T, h·d]
         output = self.resid_dropout(self.o_proj(output))  # [B, T, H]
         return output, past_kv
