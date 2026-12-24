@@ -10,21 +10,19 @@ from torch.nn import functional as F
 
 from .utils_func import apply_rotary_pos_emb, precompute_freqs_cis, repeat_kv
 
-if TYPE_CHECKING:
-    # RoPE 的 (cos, sin)，各 [seq, head_dim]
-    PositionEmbeddings = tuple[
-        Float[Tensor, "seq head_dim"], Float[Tensor, "seq head_dim"]
-    ]
+# 下面的元组别名都先给元素起名：直接写 tuple[Float[...], Float[...]] 时，
+# PyCharm 跨文件导入后不认它是类型
+# RoPE 的 (cos, sin)，各 [seq, head_dim]
+CosSinTable = Float[Tensor, "seq head_dim"]
+PositionEmbeddings = tuple[CosSinTable, CosSinTable]
 
-    # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
-    PastKeyValue = tuple[
-        Float[Tensor, "batch past kv_heads head_dim"],
-        Float[Tensor, "batch past kv_heads head_dim"],
-    ]
-    PresentKeyValue = tuple[
-        Float[Tensor, "batch total kv_heads head_dim"],
-        Float[Tensor, "batch total kv_heads head_dim"],
-    ]
+# 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
+PastKVTensor = Float[Tensor, "batch past kv_heads head_dim"]
+PastKeyValue = tuple[PastKVTensor, PastKVTensor]
+PresentKVTensor = Float[Tensor, "batch total kv_heads head_dim"]
+PresentKeyValue = tuple[PresentKVTensor, PresentKVTensor]
+
+if TYPE_CHECKING:
 
     class CausalSDPA(Protocol):
         """F.scaled_dot_product_attention 在本模块中的形状约定（无缓存，query 与 key 长度相同）。

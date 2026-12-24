@@ -27,23 +27,21 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 
 # 未直接使用，但必须保留：导出的模型加载时只复制本文件直接导入的依赖（见模块说明）
 from .utils_func import precompute_freqs_cis  # noqa: F401
-from .utils_model import RMSNorm, Attention, RotaryEmbedding
+from .utils_model import (
+    Attention,
+    PastKeyValue,
+    PositionEmbeddings,
+    PresentKeyValue,
+    RMSNorm,
+    RotaryEmbedding,
+)
 
 if TYPE_CHECKING:
     from transformers.cache_utils import Cache
     from transformers.generation.streamers import BaseStreamer
 
-    from .utils_model import PositionEmbeddings
-
-    # 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
-    PastKeyValue = tuple[
-        Float[Tensor, "batch past kv_heads head_dim"],
-        Float[Tensor, "batch past kv_heads head_dim"],
-    ]
-    PresentKeyValue = tuple[
-        Float[Tensor, "batch total kv_heads head_dim"],
-        Float[Tensor, "batch total kv_heads head_dim"],
-    ]
+# logits_to_keep 传张量时的类型。写成别名：单个维度名直接放在注解里，ruff 会报 F821
+KeepIndex = Int[Tensor, "keep"]
 
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
@@ -424,7 +422,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         attention_mask: Optional[Int[Tensor, "batch total"]] = None,
         past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
         use_cache: bool = False,
-        logits_to_keep: Union[int, Int[Tensor, " keep"]] = 0,
+        logits_to_keep: Union[int, KeepIndex] = 0,
         labels: Optional[Int[Tensor, "batch seq"]] = None,
         **kwargs: Any,
     ) -> MoeCausalLMOutputWithPast:
