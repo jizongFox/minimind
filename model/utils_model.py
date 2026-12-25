@@ -136,6 +136,41 @@ class RotaryEmbedding(nn.Module):
         )
 
 
+class RotaryEmbedding2(nn.Module):
+    """
+    to understand what it is.
+    """
+
+    def __init__(self, dim: int, max_position: int):
+        super().__init__()
+        assert dim % 2 == 0, dim
+        self.dim = dim
+        self.max_position = max_position
+        self._n_group = dim // 2
+
+        min_freq = torch.pi / max_position / 2
+        index = torch.arange(0, max_position, dtype=torch.float32)
+        # 几何级数: 第 0 对为 1，最后一对为 min_freq
+        omega = min_freq ** (torch.arange(self._n_group) / max(self._n_group - 1, 1))
+        self.register_buffer("_sin_group", torch.sin(omega * index[:, None]), persistent=False)
+        # import matplotlib.pyplot as plt
+        # plt.plot(self._sin_group[:10].numpy().T)
+        # plt.show()
+        self.register_buffer("_cos_group", torch.cos(omega * index[:, None]), persistent=False)
+
+    def forward(self, x: Float[Tensor, "B T D"], start_position: int = 0):
+        b, t, d = x.shape
+        assert d == self.dim
+        assert start_position >= 0 and start_position + t <= self.max_position
+        sin = self._sin_group[start_position: start_position + t][None, ...]
+        cos = self._cos_group[start_position: start_position + t][None, ...]
+        d1 = x[:, :, ::2]
+        d2 = x[:, :, 1::2]
+        o1 = d1 * cos - d2 * sin
+        o2 = d1 * sin + d2 * cos
+        return torch.stack((o1, o2), dim=-1).flatten(-2)
+
+
 class Attention(nn.Module):
     """因果多头自注意力（GQA + QK-Norm + RoPE + KV 缓存）。
 
