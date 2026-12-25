@@ -23,7 +23,6 @@ PresentKVTensor = Float[Tensor, "batch total kv_heads head_dim"]
 PresentKeyValue = tuple[PresentKVTensor, PresentKVTensor]
 
 if TYPE_CHECKING:
-
     class CausalSDPA(Protocol):
         """F.scaled_dot_product_attention 在本模块中的形状约定（无缓存，query 与 key 长度相同）。
 
@@ -31,13 +30,13 @@ if TYPE_CHECKING:
         """
 
         def __call__(
-            self,
-            query: Float[Tensor, "batch heads seq head_dim"],
-            key: Float[Tensor, "batch heads seq head_dim"],
-            value: Float[Tensor, "batch heads seq head_dim"],
-            *,
-            dropout_p: float,
-            is_causal: bool,
+                self,
+                query: Float[Tensor, "batch heads seq head_dim"],
+                key: Float[Tensor, "batch heads seq head_dim"],
+                value: Float[Tensor, "batch heads seq head_dim"],
+                *,
+                dropout_p: float,
+                is_causal: bool,
         ) -> Float[Tensor, "batch heads seq head_dim"]: ...
 
 
@@ -87,12 +86,12 @@ class RotaryEmbedding(nn.Module):
     freqs_sin: Tensor
 
     def __init__(
-        self,
-        *,
-        dim: int,
-        max_position_embeddings: int,
-        rope_base: float = 1e6,
-        rope_scaling: Optional[dict] = None,
+            self,
+            *,
+            dim: int,
+            max_position_embeddings: int,
+            rope_base: float = 1e6,
+            rope_scaling: Optional[dict] = None,
     ) -> None:
         """
         Args:
@@ -132,8 +131,8 @@ class RotaryEmbedding(nn.Module):
             self.freqs_cos = freqs_cos.to(self.freqs_cos.device)
             self.freqs_sin = freqs_sin.to(self.freqs_sin.device)
         return (
-            self.freqs_cos[start_pos : start_pos + seq_length],
-            self.freqs_sin[start_pos : start_pos + seq_length],
+            self.freqs_cos[start_pos: start_pos + seq_length],
+            self.freqs_sin[start_pos: start_pos + seq_length],
         )
 
 
@@ -149,15 +148,15 @@ class Attention(nn.Module):
     """
 
     def __init__(
-        self,
-        *,
-        hidden_size: int,
-        num_attention_heads: int,
-        num_key_value_heads: int,
-        head_dim: int,
-        rms_norm_eps: float,
-        dropout: float,
-        flash_attn: bool,
+            self,
+            *,
+            hidden_size: int,
+            num_attention_heads: int,
+            num_key_value_heads: int,
+            head_dim: int,
+            rms_norm_eps: float,
+            dropout: float,
+            flash_attn: bool,
     ) -> None:
         """
         Args:
@@ -196,16 +195,16 @@ class Attention(nn.Module):
         self.dropout = dropout
         # 是否允许走 PyTorch 的 scaled_dot_product_attention 快速路径
         self.flash = (
-            hasattr(torch.nn.functional, "scaled_dot_product_attention") and flash_attn
+                hasattr(torch.nn.functional, "scaled_dot_product_attention") and flash_attn
         )
 
     def forward(
-        self,
-        x: Float[Tensor, "batch seq hidden"],
-        position_embeddings: PositionEmbeddings,
-        past_key_value: Optional[PastKeyValue] = None,
-        use_cache: bool = False,
-        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+            self,
+            x: Float[Tensor, "batch seq hidden"],
+            position_embeddings: PositionEmbeddings,
+            past_key_value: Optional[PastKeyValue] = None,
+            use_cache: bool = False,
+            attention_mask: Optional[Int[Tensor, "batch total"]] = None,
     ) -> tuple[Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
         """
         Args:
@@ -230,7 +229,7 @@ class Attention(nn.Module):
         xv = xv.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
         xq, xk = self.q_norm(xq), self.k_norm(xk)  # QK-Norm：逐头对长度 d 的向量归一化
         cos, sin = position_embeddings
-        xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+        xq, xk = apply_rotary_pos_emb(xq, xk, cos=cos, sin=sin)
         # 沿时间维拼接缓存: k、v → [B, L, h_kv, d]。缓存里的 k 已归一化并旋转过，这里不再处理
         if past_key_value is not None:
             xk = torch.cat([past_key_value[0], xk], dim=1)
@@ -245,10 +244,10 @@ class Attention(nn.Module):
         # xq: b, h, T, d
         # 快速路径条件：无缓存（L = T，因果掩码是方阵）、T > 1、且没有任何被屏蔽的 token
         if (
-            self.flash
-            and (seq_len > 1)
-            and (not self.is_causal or past_key_value is None)
-            and (attention_mask is None or torch.all(attention_mask == 1))
+                self.flash
+                and (seq_len > 1)
+                and (not self.is_causal or past_key_value is None)
+                and (attention_mask is None or torch.all(attention_mask == 1))
         ):
             # 有缓存时不能走这里：is_causal 按左上角对齐掩码，T = 1 的查询只会看到第 0 个 key
             sdpa: CausalSDPA = F.scaled_dot_product_attention
@@ -271,10 +270,10 @@ class Attention(nn.Module):
             # 会退化为均匀权重而不是 NaN，其输出应由下游的 mask 丢弃
             if attention_mask is not None:
                 scores += (
-                    1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)
-                ) * -1e9
+                                  1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)
+                          ) * -1e9
             output = (
-                self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
+                    self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
             )  # [B, h, T, d]
         output = output.transpose(1, 2).reshape(
             bsz, seq_len, -1
