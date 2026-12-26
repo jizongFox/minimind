@@ -34,6 +34,8 @@ from .utils_model import (
     PresentKeyValue,
     RMSNorm,
     RotaryEmbedding,
+    HiddenAct,
+    FeedForward,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +44,9 @@ if TYPE_CHECKING:
 
 # logits_to_keep 传张量时的类型。写成别名：单个维度名直接放在注解里，ruff 会报 F821
 KeepIndex = Int[Tensor, "keep"]
+
+
+# 常用激活函数名（ACT2FN 键的子集），需要别的再加
 
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
@@ -93,7 +98,7 @@ class MiniMindConfig(PretrainedConfig):
         self.head_dim = cast(
             int, kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
         )
-        self.hidden_act = cast(str, kwargs.get("hidden_act", "silu"))
+        self.hidden_act = cast(HiddenAct, kwargs.get("hidden_act", "silu"))
         self.intermediate_size = cast(
             int,
             kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64),
@@ -140,32 +145,6 @@ class MiniMindConfig(PretrainedConfig):
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 
 
-class FeedForward(nn.Module):
-    """门控前馈网络（SwiGLU 结构，默认激活 SiLU）:
-
-        FFN(x) = W_down( σ(W_gate x) ⊙ (W_up x) )
-
-    W_gate、W_up: H → I；W_down: I → H；均无偏置。σ = ACT2FN[config.hidden_act]。
-    """
-
-    def __init__(
-        self, config: MiniMindConfig, intermediate_size: Optional[int] = None
-    ) -> None:
-        """intermediate_size 为 None（或 0）时用 config.intermediate_size；MoE 专家传入 moe_intermediate_size。"""
-        super().__init__()
-        intermediate_size = intermediate_size or config.intermediate_size
-        self.gate_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
-        self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
-        self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    def forward(
-        self, x: Float[Tensor, "*batch hidden"]
-    ) -> Float[Tensor, "*batch hidden"]:
-        """x: [..., H] → [..., H]，中间结果为 [..., I]。在 MoE 中以 [n, H] 调用。"""
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
-
-
 class MOEFeedForward(nn.Module):
     """稀疏专家混合前馈：路由器为每个 token 选 K = num_experts_per_tok 个专家。
 
@@ -182,7 +161,12 @@ class MOEFeedForward(nn.Module):
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
         self.experts = nn.ModuleList(
             [
-                FeedForward(config, intermediate_size=config.moe_intermediate_size)
+                FeedForward(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.moe_intermediate_size
+                    or config.intermediate_size,
+                    hidden_act=config.hidden_act,
+                )
                 for _ in range(config.num_experts)
             ]
         )
@@ -286,7 +270,15 @@ class MiniMindBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
+        self.mlp = (
+            FeedForward(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=config.hidden_act,
+            )
+            if not config.use_moe
+            else MOEFeedForward(config)
+        )
 
     def forward(
         self,
