@@ -26,6 +26,7 @@ PresentKVTensor = Float[Tensor, "batch total kv_heads head_dim"]
 PresentKeyValue = tuple[PresentKVTensor, PresentKVTensor]
 
 if TYPE_CHECKING:
+
     class CausalSDPA(Protocol):
         """F.scaled_dot_product_attention 在本模块中的形状约定（无缓存，query 与 key 长度相同）。
 
@@ -33,13 +34,13 @@ if TYPE_CHECKING:
         """
 
         def __call__(
-                self,
-                query: Float[Tensor, "batch heads seq head_dim"],
-                key: Float[Tensor, "batch heads seq head_dim"],
-                value: Float[Tensor, "batch heads seq head_dim"],
-                *,
-                dropout_p: float,
-                is_causal: bool,
+            self,
+            query: Float[Tensor, "batch heads seq head_dim"],
+            key: Float[Tensor, "batch heads seq head_dim"],
+            value: Float[Tensor, "batch heads seq head_dim"],
+            *,
+            dropout_p: float,
+            is_causal: bool,
         ) -> Float[Tensor, "batch heads seq head_dim"]: ...
 
 
@@ -94,12 +95,12 @@ class RotaryEmbedding(nn.Module):
     freqs_sin: Tensor
 
     def __init__(
-            self,
-            *,
-            dim: int,
-            max_position_embeddings: int,
-            rope_base: float = 1e6,
-            rope_scaling: Optional[dict] = None,
+        self,
+        *,
+        dim: int,
+        max_position_embeddings: int,
+        rope_base: float = 1e6,
+        rope_scaling: Optional[dict] = None,
     ) -> None:
         """
         Args:
@@ -139,8 +140,8 @@ class RotaryEmbedding(nn.Module):
             self.freqs_cos = freqs_cos.to(self.freqs_cos.device)
             self.freqs_sin = freqs_sin.to(self.freqs_sin.device)
         return (
-            self.freqs_cos[start_pos: start_pos + seq_length],
-            self.freqs_sin[start_pos: start_pos + seq_length],
+            self.freqs_cos[start_pos : start_pos + seq_length],
+            self.freqs_sin[start_pos : start_pos + seq_length],
         )
 
 
@@ -174,8 +175,8 @@ class RotaryEmbedding2(nn.Module):
         b, t, d = x.shape
         assert d == self.dim
         assert start_position >= 0 and start_position + t <= self.max_position
-        sin = self._sin_group[start_position: start_position + t][None, ...]
-        cos = self._cos_group[start_position: start_position + t][None, ...]
+        sin = self._sin_group[start_position : start_position + t][None, ...]
+        cos = self._cos_group[start_position : start_position + t][None, ...]
         d1 = x[:, :, ::2]
         d2 = x[:, :, 1::2]
         o1 = d1 * cos - d2 * sin
@@ -195,15 +196,15 @@ class Attention(nn.Module):
     """
 
     def __init__(
-            self,
-            *,
-            hidden_size: int,
-            num_attention_heads: int,
-            num_key_value_heads: int,
-            head_dim: int,
-            rms_norm_eps: float,
-            dropout: float,
-            flash_attn: bool,
+        self,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        rms_norm_eps: float,
+        dropout: float,
+        flash_attn: bool,
     ) -> None:
         """
         Args:
@@ -242,16 +243,16 @@ class Attention(nn.Module):
         self.dropout = dropout
         # 是否允许走 PyTorch 的 scaled_dot_product_attention 快速路径
         self.flash = (
-                hasattr(torch.nn.functional, "scaled_dot_product_attention") and flash_attn
+            hasattr(torch.nn.functional, "scaled_dot_product_attention") and flash_attn
         )
 
     def forward(
-            self,
-            x: Float[Tensor, "batch seq hidden"],
-            position_embeddings: PositionEmbeddings,
-            past_key_value: Optional[PastKeyValue] = None,
-            use_cache: bool = False,
-            attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+        self,
+        x: Float[Tensor, "batch seq hidden"],
+        position_embeddings: PositionEmbeddings,
+        past_key_value: Optional[PastKeyValue] = None,
+        use_cache: bool = False,
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
     ) -> tuple[Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
         """
         Args:
@@ -291,10 +292,10 @@ class Attention(nn.Module):
         # xq: b, h, T, d
         # 快速路径条件：无缓存（L = T，因果掩码是方阵）、T > 1、且没有任何被屏蔽的 token
         if (
-                self.flash
-                and (seq_len > 1)
-                and (not self.is_causal or past_key_value is None)
-                and (attention_mask is None or torch.all(attention_mask == 1))
+            self.flash
+            and (seq_len > 1)
+            and (not self.is_causal or past_key_value is None)
+            and (attention_mask is None or torch.all(attention_mask == 1))
         ):
             # 有缓存时不能走这里：is_causal 按左上角对齐掩码，T = 1 的查询只会看到第 0 个 key
             sdpa: CausalSDPA = F.scaled_dot_product_attention
@@ -317,10 +318,10 @@ class Attention(nn.Module):
             # 会退化为均匀权重而不是 NaN，其输出应由下游的 mask 丢弃
             if attention_mask is not None:
                 scores += (
-                                  1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)
-                          ) * -1e9
+                    1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)
+                ) * -1e9
             output = (
-                    self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
+                self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
             )  # [B, h, T, d]
         output = output.transpose(1, 2).reshape(
             bsz, seq_len, -1
@@ -338,7 +339,7 @@ class FeedForward(nn.Module):
     """
 
     def __init__(
-            self, *, hidden_size: int, intermediate_size: int, hidden_act: HiddenAct
+        self, *, hidden_size: int, intermediate_size: int, hidden_act: HiddenAct
     ) -> None:
         """
         Args:
@@ -355,7 +356,7 @@ class FeedForward(nn.Module):
         self.act_fn = ACT2FN[hidden_act]
 
     def forward(
-            self, x: Float[Tensor, "*batch hidden"]
+        self, x: Float[Tensor, "*batch hidden"]
     ) -> Float[Tensor, "*batch hidden"]:
         """x: [..., H] → [..., H]，中间结果为 [..., I]。在 MoE 中以 [n, H] 调用。"""
         intermediate_feature = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
@@ -373,16 +374,16 @@ class MOEFeedForward(nn.Module):
     """
 
     def __init__(
-            self,
-            *,
-            hidden_size: int,
-            intermediate_size: int,
-            moe_intermediate_size: int | None = None,
-            num_experts: int,
-            num_experts_per_tok: int,
-            hidden_act: HiddenAct,
-            norm_topk_prob: bool,
-            router_aux_loss_coef: float,
+        self,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        moe_intermediate_size: int | None = None,
+        num_experts: int,
+        num_experts_per_tok: int,
+        hidden_act: HiddenAct,
+        norm_topk_prob: bool,
+        router_aux_loss_coef: float,
     ) -> None:
         """建立路由器 gate [H → E]（无偏置）和 E 个 FeedForward 专家。
 
@@ -420,7 +421,7 @@ class MOEFeedForward(nn.Module):
         self.act_fn = ACT2FN[hidden_act]
 
     def forward(
-            self, x: Float[Tensor, "batch seq hidden"]
+        self, x: Float[Tensor, "batch seq hidden"]
     ) -> Float[Tensor, "batch seq hidden"]:
         """
         专家权重 w:
@@ -444,7 +445,7 @@ class MOEFeedForward(nn.Module):
         if self.norm_topk_prob:
             if k > 1:
                 topk_weight = topk_weight / (
-                        topk_weight.sum(dim=-1, keepdim=True) + 1e-20
+                    topk_weight.sum(dim=-1, keepdim=True) + 1e-20
                 )
             else:
                 # w = p_top - stop_grad(p_top) + 1：前向恒为 1，反向 ∂w/∂θ = ∂p_top/∂θ。
@@ -456,7 +457,7 @@ class MOEFeedForward(nn.Module):
                     sorted=False,
                 )[0]
                 topk_weight = (
-                        top1 - top1.detach() + 1.0
+                    top1 - top1.detach() + 1.0
                 )  # k=1: 1.0 forward on purpose, gradient via straight-through
         y = torch.zeros_like(x_flat)  # [n, H]
         for i, expert in enumerate(self.experts):
@@ -486,9 +487,9 @@ class MOEFeedForward(nn.Module):
                 F.one_hot(topk_idx, self.num_experts).float().mean(0)
             )  # [K, E]，对 K 求和即 f
             self.aux_loss = (
-                    (load * scores.mean(0)).sum()
-                    * self.num_experts
-                    * self.router_aux_loss_coef
+                (load * scores.mean(0)).sum()
+                * self.num_experts
+                * self.router_aux_loss_coef
             )
         else:
             self.aux_loss = scores.new_zeros(1).squeeze()  # 评估时或 λ = 0：标量 0
@@ -574,12 +575,12 @@ class MiniMindBlock(nn.Module):
         )
 
     def forward(
-            self,
-            hidden_states: Float[Tensor, "batch seq hidden"],
-            position_embeddings: PositionEmbeddings,
-            past_key_value: Optional[PastKeyValue] = None,
-            use_cache: bool = False,
-            attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+        self,
+        hidden_states: Float[Tensor, "batch seq hidden"],
+        position_embeddings: PositionEmbeddings,
+        past_key_value: Optional[PastKeyValue] = None,
+        use_cache: bool = False,
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
     ) -> tuple[Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
         """依次应用 Pre-Norm 注意力和 Pre-Norm 前馈网络，并各自加回残差。
 
