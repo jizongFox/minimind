@@ -44,6 +44,11 @@ if TYPE_CHECKING:
         ) -> Float[Tensor, "batch heads seq head_dim"]: ...
 
 
+# 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
+#                                     MiniMind Model
+# 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
+
+
 class RMSNorm(torch.nn.Module):
     """RMSNorm：只按均方根缩放，不减均值、无偏置。
 
@@ -357,3 +362,135 @@ class FeedForward(nn.Module):
         intermediate_feature = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
 
         return self.down_proj(intermediate_feature)
+
+
+class MOEFeedForward(nn.Module):
+    """稀疏专家混合前馈：路由器为每个 token 从 E = num_experts 个专家里选 K = num_experts_per_tok 个。
+
+        p = softmax(W_router x) ∈ R^E
+        y = Σ_{e ∈ top-K(p)} w_e · FFN_e(x)
+
+    前向同时把负载均衡辅助损失写到 self.aux_loss（副作用，由 MiniMindModel 累加）。
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        moe_intermediate_size: int | None = None,
+        num_experts: int,
+        num_experts_per_tok: int,
+        hidden_act: HiddenAct,
+        norm_topk_prob: bool,
+        router_aux_loss_coef: float,
+    ) -> None:
+        """建立路由器 gate [H → E]（无偏置）和 E 个 FeedForward 专家。
+
+        Args:
+            hidden_size: 输入和输出维度 H。
+            intermediate_size: 稠密 FFN 的中间维度，只在 moe_intermediate_size 为 None（或 0）时使用。
+            moe_intermediate_size: 每个专家的中间维度 I。
+            num_experts: 专家总数 E。
+            num_experts_per_tok: 每个 token 选的专家数 K，须 ≤ num_experts。
+            hidden_act: 专家内部的激活函数名，见 HiddenAct。
+            norm_topk_prob: True 时按 forward 的规则归一化 top-K 权重。
+            router_aux_loss_coef: 负载均衡辅助损失系数 λ，0 表示不计。
+        """
+        super().__init__()
+        self.moe_intermediate_size = moe_intermediate_size
+        self.intermediate_size = intermediate_size
+        self.hidden_size = hidden_size
+        self.num_experts = num_experts
+        self.hidden_act = hidden_act
+        self.num_experts_per_tok = num_experts_per_tok
+        self.norm_topk_prob = norm_topk_prob
+        self.router_aux_loss_coef = router_aux_loss_coef
+
+        self.gate = nn.Linear(hidden_size, num_experts, bias=False)
+        self.experts = nn.ModuleList(
+            [
+                FeedForward(
+                    hidden_size=hidden_size,
+                    intermediate_size=moe_intermediate_size or intermediate_size,
+                    hidden_act=hidden_act,
+                )
+                for _ in range(num_experts)
+            ]
+        )
+        self.act_fn = ACT2FN[hidden_act]
+
+    def forward(
+        self, x: Float[Tensor, "batch seq hidden"]
+    ) -> Float[Tensor, "batch seq hidden"]:
+        """
+        专家权重 w:
+            norm_topk_prob 且 K > 1:  w_e = p_e / (Σ_{top-K} p + 1e-20)
+            norm_topk_prob 且 K = 1:  前向 w = 1（直通估计，见函数内注释）
+            否则:                      w_e = p_e
+
+        Args:
+            x: [B, T, H]，需内存连续（用 view 展平）。
+
+        Returns:
+            [B, T, H]，dtype 同 x。副作用：设置标量 self.aux_loss。
+        """
+        batch_size, seq_len, hidden_dim = x.shape
+        x_flat = x.view(-1, hidden_dim)  # [n, H]，n = B·T
+        scores = F.softmax(self.gate(x_flat), dim=-1)  # p: [n, E]
+        k = self.num_experts_per_tok  # 公式里的 K
+        topk_weight, topk_idx = torch.topk(
+            scores, k=k, dim=-1, sorted=False
+        )  # 各 [n, K]
+        if self.norm_topk_prob:
+            if k > 1:
+                topk_weight = topk_weight / (
+                    topk_weight.sum(dim=-1, keepdim=True) + 1e-20
+                )
+            else:
+                # w = p_top - stop_grad(p_top) + 1：前向恒为 1，反向 ∂w/∂θ = ∂p_top/∂θ。
+                # p_top 由 x.detach() 重新计算，所以这条梯度只到路由器权重，不回传给 x
+                top1 = torch.topk(
+                    F.softmax(self.gate(x_flat.detach()), dim=-1),
+                    k=1,
+                    dim=-1,
+                    sorted=False,
+                )[0]
+                topk_weight = (
+                    top1 - top1.detach() + 1.0
+                )  # k=1: 1.0 forward on purpose, gradient via straight-through
+        y = torch.zeros_like(x_flat)  # [n, H]
+        for i, expert in enumerate(self.experts):
+            mask = topk_idx == i  # [n, K]，每行至多一个 True
+            if mask.any():
+                token_idx = (
+                    mask.any(dim=-1).nonzero().flatten()
+                )  # 路由到专家 i 的 token 下标: [n_i]
+                weight = topk_weight[mask].view(
+                    -1, 1
+                )  # [n_i, 1]；按行优先取出，顺序与 token_idx 一致
+                # y[token_idx] += w · FFN_i(x[token_idx])
+                y.index_add_(
+                    0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype)
+                )
+            elif self.training:
+                # 本批没有 token 选中专家 i：加 0·Σθ_i 让它仍在计算图里（DDP 要求参数都参与反向）。
+                # 这样其梯度是全零张量而非 None，AdamW 仍会对它做权重衰减和动量更新
+                y[0, 0] += 0 * sum(p.sum() for p in expert.parameters())
+        if self.training and self.router_aux_loss_coef > 0:
+            # f_e = 选中专家 e 的 token 比例（Σ_e f_e = K），p̄_e = 路由概率对所有 token 的均值（含 padding）
+            #     aux = λ · E · Σ_e f_e · p̄_e
+            # 完全均衡时为 λ·K；K = 1 且全部集中到一个专家时为 λ·E。
+            # f 来自离散下标、没有梯度，梯度只经 p̄ 回到路由器和 x
+            # NOTE(review): 这里没有用 attention_mask，padding token 也计入负载均衡统计。
+            load = (
+                F.one_hot(topk_idx, self.num_experts).float().mean(0)
+            )  # [K, E]，对 K 求和即 f
+            self.aux_loss = (
+                (load * scores.mean(0)).sum()
+                * self.num_experts
+                * self.router_aux_loss_coef
+            )
+        else:
+            self.aux_loss = scores.new_zeros(1).squeeze()  # 评估时或 λ = 0：标量 0
+        return y.view(batch_size, seq_len, hidden_dim)
