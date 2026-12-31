@@ -61,17 +61,17 @@ class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
 
     def __init__(
-        self,
-        hidden_size: int = 768,
-        num_hidden_layers: int = 8,
-        use_moe: bool = False,
-        *,
-        dropout: float = 0.0,
-        vocab_size: int = 6400,
-        bos_token_id: int | None = 1,
-        eos_token_id: int | list[int] | None = 2,
-        flash_attn: bool = True,
-        **kwargs: Any,
+            self,
+            hidden_size: int = 768,
+            num_hidden_layers: int = 8,
+            use_moe: bool = False,
+            *,
+            dropout: float = 0.0,
+            vocab_size: int = 6400,
+            bos_token_id: int | None = 1,
+            eos_token_id: int | list[int] | None = 2,
+            flash_attn: bool = True,
+            **kwargs: Any,
     ) -> None:
         """
         Args:
@@ -151,6 +151,24 @@ class MiniMindConfig(PretrainedConfig):
             float, kwargs.get("router_aux_loss_coef", 5e-4)
         )
 
+    def __repr__(self) -> str:
+        """单行摘要，只列结构参数；完整字段见 to_json_string()。"""
+        keys = [
+            "hidden_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "intermediate_size",
+            "vocab_size",
+            "max_position_embeddings",
+            "use_moe",
+        ]
+        if self.use_moe:
+            keys += ["num_experts", "num_experts_per_tok", "moe_intermediate_size"]
+        args = ", ".join(f"{k}={getattr(self, k)!r}" for k in keys)
+        return f"{type(self).__name__}({args})"
+
 
 class MiniMindModel(nn.Module):
     """不含输出头的主干：词嵌入 → N × MiniMindBlock → RMSNorm。
@@ -201,12 +219,12 @@ class MiniMindModel(nn.Module):
         )
 
     def forward(
-        self,
-        input_ids: Int[Tensor, "batch seq"],
-        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-        past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
-        use_cache: bool = False,
-        **kwargs: Any,
+            self,
+            input_ids: Int[Tensor, "batch seq"],
+            attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+            past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
+            use_cache: bool = False,
+            **kwargs: Any,
     ) -> tuple[
         Float[Tensor, "batch seq hidden"],
         list[Optional[PresentKeyValue]],
@@ -228,6 +246,12 @@ class MiniMindModel(nn.Module):
                 aux_loss: 标量，各 MoE 层 aux_loss 之和（非 MoE 时为 0）。
         """
         batch_size, seq_length = input_ids.shape
+        # if kwargs.get("tokenizer", None) is not None:
+        #     tokenizer = kwargs.pop("tokenizer")
+        #     _result = tokenizer.decode(input_ids[0].cpu().detach(), skip_special_tokens=True)
+        #     import rich.pretty
+        #     rich.pretty.pprint(_result)
+
         if hasattr(past_key_values, "layers"):
             past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
@@ -277,14 +301,14 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         self.post_init()
 
     def forward(
-        self,
-        input_ids: Int[Tensor, "batch seq"],
-        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-        past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
-        use_cache: bool = False,
-        logits_to_keep: Union[int, KeepIndex] = 0,
-        labels: Optional[Int[Tensor, "batch seq"]] = None,
-        **kwargs: Any,
+            self,
+            input_ids: Int[Tensor, "batch seq"],
+            attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+            past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
+            use_cache: bool = False,
+            logits_to_keep: Union[int, KeepIndex] = 0,
+            labels: Optional[Int[Tensor, "batch seq"]] = None,
+            **kwargs: Any,
     ) -> MoeCausalLMOutputWithPast:
         """
         Args:
@@ -334,20 +358,20 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     # https://github.com/jingyaogong/minimind/discussions/611
     @torch.inference_mode()
     def generate(
-        self,
-        inputs: Optional[Int[Tensor, "batch prompt"]] = None,
-        attention_mask: Optional[Int[Tensor, "batch prompt"]] = None,
-        max_new_tokens: int = 8192,
-        temperature: float = 0.85,
-        top_p: float = 0.85,
-        top_k: int = 50,
-        eos_token_id: Optional[int] = 2,
-        streamer: Optional[BaseStreamer] = None,
-        use_cache: bool = True,
-        num_return_sequences: int = 1,
-        do_sample: bool = True,
-        repetition_penalty: float = 1.0,
-        **kwargs: Any,
+            self,
+            inputs: Optional[Int[Tensor, "batch prompt"]] = None,
+            attention_mask: Optional[Int[Tensor, "batch prompt"]] = None,
+            max_new_tokens: int = 8192,
+            temperature: float = 0.85,
+            top_p: float = 0.85,
+            top_k: int = 50,
+            eos_token_id: Optional[int] = 2,
+            streamer: Optional[BaseStreamer] = None,
+            use_cache: bool = True,
+            num_return_sequences: int = 1,
+            do_sample: bool = True,
+            repetition_penalty: float = 1.0,
+            **kwargs: Any,
     ) -> Union[Int[Tensor, "rows total"], dict[str, Any]]:
         """自回归生成（覆盖 GenerationMixin.generate，只实现下列参数）。
 
@@ -440,7 +464,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                 # mask[j]: 概率降序前 j+1 项累计 > top_p。右移一位后，使累计首次超过阈值的
                 # 那个 token 仍被保留；再按 sorted_indices 写回词表原顺序
                 mask = (
-                    torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                        torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
                 )
                 logits[
                     mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))

@@ -19,7 +19,7 @@ import torch
 import torch.distributed as dist
 from contextlib import nullcontext
 from typing import Any, Optional, cast
-from torch import optim, nn
+from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_minimind import MiniMindConfig
@@ -40,11 +40,11 @@ warnings.filterwarnings("ignore")
 
 
 def train_epoch(
-    epoch: int,
-    loader: DataLoader,
-    iters: int,
-    start_step: int = 0,
-    wandb: Optional[Any] = None,
+        epoch: int,
+        loader: DataLoader,
+        iters: int,
+        start_step: int = 0,
+        wandb: Optional[Any] = None,
 ) -> None:
     """训练一个 epoch 的监督语言模型。
 
@@ -79,7 +79,7 @@ def train_epoch(
             param_group["lr"] = lr
 
         with autocast_ctx:
-            res = model(input_ids, labels=labels)
+            res = model(input_ids, labels=labels, tokenizer=tokenizer)
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
@@ -278,7 +278,7 @@ if __name__ == "__main__":
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
     train_ds = PretrainDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
-    scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == "float16"))
+    scaler = torch.amp.GradScaler(enabled=(args.dtype == "float16"), device="cuda")
     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
 
     # ========== 6. 从ckp恢复状态 ==========
