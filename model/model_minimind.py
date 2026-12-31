@@ -27,8 +27,7 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 # 未直接使用，但必须保留：导出的模型加载时只复制本文件直接导入的依赖（见模块说明）
 from .utils_func import precompute_freqs_cis  # noqa: F401
 from .utils_model import (
-    PastKeyValue,
-    PresentKeyValue,
+    KVCache,
     RMSNorm,
     RotaryEmbedding,
     HiddenAct,
@@ -37,7 +36,6 @@ from .utils_model import (
 )
 
 if TYPE_CHECKING:
-    from transformers.cache_utils import Cache
     from transformers.generation.streamers import BaseStreamer
 
 # logits_to_keep 传张量时的类型。写成别名：单个维度名直接放在注解里，ruff 会报 F821
@@ -223,27 +221,17 @@ class MiniMindModel(nn.Module):
             self,
             input_ids: Int[Tensor, "batch seq"],
             attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-            past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
-            use_cache: bool = False,
-            **kwargs: Any,
-    ) -> tuple[
-        Float[Tensor, "batch seq hidden"],
-        list[Optional[PresentKeyValue]],
-        Float[Tensor, ""],
-    ]:
+            kv_cache: Optional[KVCache] = None,
+    ) -> tuple[Float[Tensor, "batch seq hidden"], Float[Tensor, ""]]:
         """
         Args:
             input_ids: [B, T] token id（使用缓存时只传新 token）。
             attention_mask: [B, P+T]，语义同 Attention.forward。
-            past_key_values: 长度为层数的列表，每项是 (k, v) 或 None。传入 Hugging Face 的
-                Cache 对象（带 .layers 属性）会被直接丢弃，按无缓存处理。
-            use_cache: 是否返回每层的 (k, v)。
-            **kwargs: 忽略。
+            kv_cache: 已有 P 个位置的缓存，各层会把本次 T 个位置原地追加进去；None 表示不用缓存。
 
         Returns:
-            (hidden_states, presents, aux_loss):
+            (hidden_states, aux_loss):
                 hidden_states: [B, T, H]，已过最终 RMSNorm；
-                presents: 长度等于层数的列表；
                 aux_loss: 标量，各 MoE 层 aux_loss 之和（非 MoE 时为 0）。
         """
         batch_size, seq_length = input_ids.shape
@@ -253,31 +241,24 @@ class MiniMindModel(nn.Module):
         #     import rich.pretty
         #     rich.pretty.pprint(_result)
 
-        if hasattr(past_key_values, "layers"):
-            past_key_values = None
-        past_key_values = past_key_values or [None] * len(self.layers)
-        start_pos = (
-            past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
-        )  # P
+        # P；必须在各层追加缓存之前读取
+        start_pos = kv_cache.seq_len if kv_cache is not None else 0
         hidden_states = self.dropout(self.embed_tokens(input_ids))  # [B, T, H]
         # 绝对位置 P..P+T-1 对应的行，各 [T, d]；要求 P + T ≤ max_position_embeddings
         position_embeddings = self.rotary_emb(start_pos, seq_length)
-        presents = []
-        for layer, past_key_value in zip(self.layers, past_key_values):
-            hidden_states, present = layer(
+        for layer in self.layers:
+            hidden_states = layer(
                 hidden_states,
                 position_embeddings,
-                past_key_value=past_key_value,
-                use_cache=use_cache,
+                kv_cache=kv_cache,
                 attention_mask=attention_mask,
             )
-            presents.append(present)
         hidden_states = self.norm(hidden_states)
         aux_loss = sum(
             [l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)],
             hidden_states.new_zeros(1).squeeze(),
         )
-        return hidden_states, presents, aux_loss
+        return hidden_states, aux_loss
 
 
 class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
@@ -305,7 +286,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             self,
             input_ids: Int[Tensor, "batch seq"],
             attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-            past_key_values: Union[Cache, list[Optional[PastKeyValue]], None] = None,
+            past_key_values: Optional[KVCache] = None,
             use_cache: bool = False,
             logits_to_keep: Union[int, KeepIndex] = 0,
             labels: Optional[Int[Tensor, "batch seq"]] = None,
@@ -313,9 +294,12 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     ) -> MoeCausalLMOutputWithPast:
         """
         Args:
-            input_ids, attention_mask, past_key_values, use_cache: 见 MiniMindModel.forward。
+            input_ids, attention_mask: 见 MiniMindModel.forward。
+            past_key_values: 上一次前向返回的 KVCache，会被原地更新。不支持 Hugging Face 的 Cache 对象。
+            use_cache: 没有传入 past_key_values 时，是否新建一个 KVCache；传入时总是使用并更新它。
             logits_to_keep: 整数 n 表示只对最后 n 个位置算 logits（0 = 全部）；也可传位置下标张量。
             labels: [B, T]，与 input_ids 对齐（未移位），-100 处不计损失。需要 logits_to_keep = 0。
+            **kwargs: 忽略。
 
         Returns:
             MoeCausalLMOutputWithPast:
@@ -325,12 +309,12 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                     整个 batch 没有任何有效标签时为 NaN。
                 aux_loss: MoE 负载均衡损失，不包含在 loss 里，需调用方相加。
                 logits: [B, keep, V]。
-                past_key_values: 长度等于层数的列表。
+                past_key_values: 已包含本次 T 个位置的 KVCache；不用缓存时为 None。
                 hidden_states: 最后一层归一化输出 [B, T, H]（不是 HF 惯例的逐层元组）。
         """
-        hidden_states, past_key_values, aux_loss = self.model(
-            input_ids, attention_mask, past_key_values, use_cache, **kwargs
-        )
+        if past_key_values is None and use_cache:
+            past_key_values = KVCache(len(self.model.layers))
+        hidden_states, aux_loss = self.model(input_ids, attention_mask, past_key_values)
         # logits_to_keep = n → slice(-n, None)；n = 0 时即 slice(0, None)，保留全部
         slice_indices = (
             slice(-logits_to_keep, None)
@@ -387,7 +371,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             top_k: 只保留最大的 top_k 个 logit，≤ 0 时关闭。
             eos_token_id: 某行生成 EOS 后，该行后续都填 EOS；所有行结束即停止。None 关闭。
             streamer: 先接收整个 prompt，之后每步接收 [B, 1] 的新 token。
-            use_cache: 是否使用 KV 缓存（False 时每步重算整个序列）。
+            use_cache: 是否使用 KV 缓存（False 时每步重算整个序列）；传入 past_key_values 时总是使用。
             num_return_sequences: 整批复制 n 次，行顺序为 b0, b1, …, b0, b1, …
                 （与 HF 的同一样本相邻排列不同）。
             do_sample: True 采样，False 取 argmax。
@@ -397,7 +381,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
 
         Returns:
             [B·n, P + 新增长度] 的 token id（inference tensor）；return_kv=True 时返回
-            {'generated_ids': 上述张量, 'past_kv': 缓存}。
+            {'generated_ids': 上述张量, 'past_kv': KVCache 或 None}。
 
         Raises:
             ValueError: do_sample=True 且 temperature 不是有限正数。
@@ -420,7 +404,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             streamer.put(input_ids.cpu())
         for _ in range(max_new_tokens):
             past_len = (
-                past_key_values[0][0].shape[1] if past_key_values else 0
+                past_key_values.seq_len if past_key_values is not None else 0
             )  # 缓存覆盖的长度
             outputs = self.forward(
                 input_ids[:, past_len:],
@@ -482,7 +466,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                     next_token,
                 )
             input_ids = torch.cat([input_ids, next_token], dim=-1)
-            past_key_values = outputs.past_key_values if use_cache else None
+            past_key_values = outputs.past_key_values
             if streamer:
                 streamer.put(next_token.cpu())
             if eos_token_id is not None:
