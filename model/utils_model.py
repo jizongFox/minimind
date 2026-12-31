@@ -19,11 +19,8 @@ HiddenAct = Literal["silu", "swish", "gelu", "gelu_new", "relu", "mish"]
 CosSinTable = Float[Tensor, "seq head_dim"]
 PositionEmbeddings = tuple[CosSinTable, CosSinTable]
 
-# 单层 KV 缓存 (k, v)；k 已做过 QK-Norm 与 RoPE。输入缓存长度为 past，拼上本次位置后为 total = past + seq
-PastKVTensor = Float[Tensor, "batch past kv_heads head_dim"]
-PastKeyValue = tuple[PastKVTensor, PastKVTensor]
-PresentKVTensor = Float[Tensor, "batch total kv_heads head_dim"]
-PresentKeyValue = tuple[PresentKVTensor, PresentKVTensor]
+# KVCache 中单层的 k 或 v
+KVTensor = Float[Tensor, "batch cached kv_heads head_dim"]
 
 if TYPE_CHECKING:
 
@@ -47,6 +44,42 @@ if TYPE_CHECKING:
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Model
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
+
+
+class KVCache:
+    """整个模型的 KV 缓存：每层一对 (k, v)，各 [B, P, h_kv, d]，P 为已缓存的位置数。
+
+    k 已做过 QK-Norm 与 RoPE；k、v 都还没有复制 KV 头。
+    """
+
+    def __init__(self, num_layers: int) -> None:
+        """建立 num_layers 层的空缓存。"""
+        self._layers: list[Optional[tuple[KVTensor, KVTensor]]] = [None] * num_layers
+
+    @property
+    def seq_len(self) -> int:
+        """已缓存的位置数 P。只在两次前向之间读取：前向途中各层长度不一致。"""
+        first = self._layers[0]
+        return 0 if first is None else first[0].shape[1]
+
+    def append(
+        self, layer_id: int, k: KVTensor, v: KVTensor
+    ) -> tuple[KVTensor, KVTensor]:
+        """把本次 T 个位置追加到第 layer_id 层（原地更新缓存）。
+
+        Args:
+            layer_id: 层编号，从 0 开始。
+            k, v: 本次位置的 k、v，各 [B, T, h_kv, d]。
+
+        Returns:
+            该层全部的 (k, v)，各 [B, P + T, h_kv, d]。
+        """
+        past = self._layers[layer_id]
+        if past is not None:
+            k = torch.cat([past[0], k], dim=1)
+            v = torch.cat([past[1], v], dim=1)
+        self._layers[layer_id] = (k, v)
+        return k, v
 
 
 class RMSNorm(torch.nn.Module):
@@ -198,6 +231,7 @@ class Attention(nn.Module):
     def __init__(
         self,
         *,
+        layer_id: int,
         hidden_size: int,
         num_attention_heads: int,
         num_key_value_heads: int,
@@ -208,6 +242,7 @@ class Attention(nn.Module):
     ) -> None:
         """
         Args:
+            layer_id: 层编号，用于在 KVCache 中定位本层。
             hidden_size: 输入和输出维度 H。
             num_attention_heads: 查询头数 h。
             num_key_value_heads: KV 头数 h_kv。h 必须能被 h_kv 整除
@@ -218,6 +253,7 @@ class Attention(nn.Module):
             flash_attn: 是否允许走 scaled_dot_product_attention 快速路径。
         """
         super().__init__()
+        self.layer_id = layer_id
         self.num_key_value_heads = num_key_value_heads
         self.n_local_heads = num_attention_heads
         self.n_local_kv_heads = self.num_key_value_heads
@@ -250,21 +286,18 @@ class Attention(nn.Module):
         self,
         x: Float[Tensor, "batch seq hidden"],
         position_embeddings: PositionEmbeddings,
-        past_key_value: Optional[PastKeyValue] = None,
-        use_cache: bool = False,
+        kv_cache: Optional[KVCache] = None,
         attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-    ) -> tuple[Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
+    ) -> Float[Tensor, "batch seq hidden"]:
         """
         Args:
             x: [B, T, H]，本次要计算的位置（用缓存逐 token 生成时 T = 1）。
             position_embeddings: (cos, sin)，各 [T, d]，对应绝对位置 P..P+T-1。
-            past_key_value: (k, v)，各 [B, P, h_kv, d]；k 已做过 QK-Norm 与 RoPE。
-            use_cache: True 时返回拼接后的 (k, v) 供下一步使用。
+            kv_cache: 已有 P 个位置的缓存，本次 T 个位置会原地追加进去；None 表示不用缓存（P = 0）。
             attention_mask: [B, L]（L = P + T），1 = 有效，0 = padding；整数或布尔。
 
         Returns:
-            (output, present)：output 为 [B, T, H]；present 是各 [B, L, h_kv, d] 的 (k, v)
-            （复制 KV 头之前），use_cache=False 时为 None。
+            [B, T, H]。
         """
         bsz, seq_len, _ = x.shape
         xq, xk, xv = (
@@ -278,11 +311,10 @@ class Attention(nn.Module):
         xq, xk = self.q_norm(xq), self.k_norm(xk)  # QK-Norm：逐头对长度 d 的向量归一化
         cos, sin = position_embeddings
         xq, xk = apply_rotary_pos_emb(xq, xk, cos=cos, sin=sin)
-        # 沿时间维拼接缓存: k、v → [B, L, h_kv, d]。缓存里的 k 已归一化并旋转过，这里不再处理
-        if past_key_value is not None:
-            xk = torch.cat([past_key_value[0], xk], dim=1)
-            xv = torch.cat([past_key_value[1], xv], dim=1)
-        past_kv = (xk, xv) if use_cache else None
+        # 追加到缓存并取回全部位置: k、v → [B, L, h_kv, d]。缓存里的 k 已归一化并旋转过，这里不再处理
+        if kv_cache is not None:
+            xk, xv = kv_cache.append(self.layer_id, xk, xv)
+        total_len = xk.shape[1]  # L
         # 换成 [B, 头, 时间, d]；k、v 先把 h_kv 个头复制成 h 个
         xq, xk, xv = (
             xq.transpose(1, 2),
@@ -290,14 +322,14 @@ class Attention(nn.Module):
             repeat_kv(xv, self.n_rep).transpose(1, 2),
         )
         # xq: b, h, T, d
-        # 快速路径条件：无缓存（L = T，因果掩码是方阵）、T > 1、且没有任何被屏蔽的 token
+        # 快速路径条件：没有历史位置（L = T，因果掩码是方阵）、T > 1、且没有任何被屏蔽的 token
         if (
             self.flash
             and (seq_len > 1)
-            and (not self.is_causal or past_key_value is None)
+            and (not self.is_causal or total_len == seq_len)
             and (attention_mask is None or torch.all(attention_mask == 1))
         ):
-            # 有缓存时不能走这里：is_causal 按左上角对齐掩码，T = 1 的查询只会看到第 0 个 key
+            # 有历史位置时不能走这里：is_causal 按左上角对齐掩码，T = 1 的查询只会看到第 0 个 key
             sdpa: CausalSDPA = F.scaled_dot_product_attention
             output = sdpa(
                 xq,
@@ -327,7 +359,7 @@ class Attention(nn.Module):
             bsz, seq_len, -1
         )  # 拼接各头: [B, T, h·d]
         output = self.resid_dropout(self.o_proj(output))  # [B, T, H]
-        return output, past_kv
+        return output
 
 
 class FeedForward(nn.Module):
@@ -526,7 +558,7 @@ class MiniMindBlock(nn.Module):
         """构造自注意力、两处残差分支的 RMSNorm 和前馈网络。
 
         Args:
-            layer_id: 层编号，目前未使用。
+            layer_id: 层编号，用于在 KVCache 中定位本层。
             hidden_size: 输入和输出的隐藏维度 H。
             num_attention_heads: 查询头数 h，须能被 KV 头数整除。
             num_key_value_heads: KV 头数 h_kv；等于 h 时为普通多头注意力。
@@ -545,6 +577,7 @@ class MiniMindBlock(nn.Module):
         """
         super().__init__()
         self.self_attn = Attention(
+            layer_id=layer_id,
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
             num_key_value_heads=num_key_value_heads,
@@ -578,33 +611,29 @@ class MiniMindBlock(nn.Module):
         self,
         hidden_states: Float[Tensor, "batch seq hidden"],
         position_embeddings: PositionEmbeddings,
-        past_key_value: Optional[PastKeyValue] = None,
-        use_cache: bool = False,
+        kv_cache: Optional[KVCache] = None,
         attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-    ) -> tuple[Float[Tensor, "batch seq hidden"], Optional[PresentKeyValue]]:
+    ) -> Float[Tensor, "batch seq hidden"]:
         """依次应用 Pre-Norm 注意力和 Pre-Norm 前馈网络，并各自加回残差。
 
         Args:
             hidden_states: 本次处理的隐藏状态 [B, T, H]，不会被原地修改。
             position_embeddings: 当前 T 个位置的 RoPE (cos, sin)，各为 [T, d]。
-            past_key_value: 此层此前缓存的 (k, v)，各为 [B, P, h_kv, d]。
-            use_cache: 是否返回追加了当前 T 个位置的 KV 缓存。
+            kv_cache: 见 Attention.forward。
             attention_mask: [B, P + T]，1 表示有效，0 表示 padding。
 
         Returns:
-            (hidden_states, present_key_value)：输出为 [B, T, H]；缓存中的 k 和 v
-            各为 [B, P + T, h_kv, d]，use_cache=False 时缓存为 None。
+            [B, T, H]。
         """
         residual = hidden_states
-        hidden_states, present_key_value = self.self_attn(
+        hidden_states = self.self_attn(
             self.input_layernorm(hidden_states),
             position_embeddings,
-            past_key_value,
-            use_cache,
+            kv_cache,
             attention_mask,
         )
         hidden_states += residual  # 原地加在注意力输出上: h = x + Attn(norm(x))
         hidden_states = hidden_states + self.mlp(
             self.post_attention_layernorm(hidden_states)
         )  # h + FFN(norm(h))
-        return hidden_states, present_key_value
+        return hidden_states
