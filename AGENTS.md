@@ -62,7 +62,6 @@ EOF
 
 - 权重链：`pretrain`（默认从零）→ `full_sft` → LoRA / DPO / PPO / GRPO / Agent（默认从 `full_sft`）。
 - 权重写到 `../out/`；续训文件固定写到 `../checkpoints/`，不受 `--save_dir` 影响。按默认参数运行会覆盖同名的已有文件。
-- `checkpoints/` 没有被 git 忽略，不要 `git add -A`。
 - PPO / GRPO / Agent 还需要仓库外的奖励模型（默认 `../../internlm2-1_8b-reward`）。
 - `--use_wandb` 实际使用 SwanLab。
 
