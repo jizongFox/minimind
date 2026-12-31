@@ -25,6 +25,7 @@ from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 
 # 未直接使用，但必须保留：导出的模型加载时只复制本文件直接导入的依赖（见模块说明）
+from .utils_func import precompute_freqs_cis  # noqa: F401
 from .utils_model import (
     PastKeyValue,
     PresentKeyValue,
