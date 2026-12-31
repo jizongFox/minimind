@@ -62,6 +62,18 @@ class KVCache:
         first = self._layers[0]
         return 0 if first is None else first[0].shape[1]
 
+    def __str__(self) -> str:
+        """返回层数和已缓存位置数；非空时附上第 0 层 k 的形状、dtype 和设备。"""
+        info = f"num_layers={len(self._layers)}, seq_len={self.seq_len}"
+        first = self._layers[0]
+        if first is not None:
+            k = first[0]
+            info += f", shape={tuple(k.shape)}, dtype={k.dtype}, device={k.device}"
+        return f"KVCache({info})"
+
+    def __repr__(self) -> str:
+        return str(self)
+
     def append(
         self, layer_id: int, k: KVTensor, v: KVTensor
     ) -> tuple[KVTensor, KVTensor]:

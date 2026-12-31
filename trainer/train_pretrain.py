@@ -40,11 +40,11 @@ warnings.filterwarnings("ignore")
 
 
 def train_epoch(
-        epoch: int,
-        loader: DataLoader,
-        iters: int,
-        start_step: int = 0,
-        wandb: Optional[Any] = None,
+    epoch: int,
+    loader: DataLoader,
+    iters: int,
+    start_step: int = 0,
+    wandb: Optional[Any] = None,
 ) -> None:
     """训练一个 epoch 的监督语言模型。
 

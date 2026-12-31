@@ -60,17 +60,17 @@ class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
 
     def __init__(
-            self,
-            hidden_size: int = 768,
-            num_hidden_layers: int = 8,
-            use_moe: bool = False,
-            *,
-            dropout: float = 0.0,
-            vocab_size: int = 6400,
-            bos_token_id: int | None = 1,
-            eos_token_id: int | list[int] | None = 2,
-            flash_attn: bool = True,
-            **kwargs: Any,
+        self,
+        hidden_size: int = 768,
+        num_hidden_layers: int = 8,
+        use_moe: bool = False,
+        *,
+        dropout: float = 0.0,
+        vocab_size: int = 6400,
+        bos_token_id: int | None = 1,
+        eos_token_id: int | list[int] | None = 2,
+        flash_attn: bool = True,
+        **kwargs: Any,
     ) -> None:
         """
         Args:
@@ -218,10 +218,10 @@ class MiniMindModel(nn.Module):
         )
 
     def forward(
-            self,
-            input_ids: Int[Tensor, "batch seq"],
-            attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-            kv_cache: Optional[KVCache] = None,
+        self,
+        input_ids: Int[Tensor, "batch seq"],
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+        kv_cache: Optional[KVCache] = None,
     ) -> tuple[Float[Tensor, "batch seq hidden"], Float[Tensor, ""]]:
         """
         Args:
@@ -283,14 +283,14 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         self.post_init()
 
     def forward(
-            self,
-            input_ids: Int[Tensor, "batch seq"],
-            attention_mask: Optional[Int[Tensor, "batch total"]] = None,
-            past_key_values: Optional[KVCache] = None,
-            use_cache: bool = False,
-            logits_to_keep: Union[int, KeepIndex] = 0,
-            labels: Optional[Int[Tensor, "batch seq"]] = None,
-            **kwargs: Any,
+        self,
+        input_ids: Int[Tensor, "batch seq"],
+        attention_mask: Optional[Int[Tensor, "batch total"]] = None,
+        past_key_values: Optional[KVCache] = None,
+        use_cache: bool = False,
+        logits_to_keep: Union[int, KeepIndex] = 0,
+        labels: Optional[Int[Tensor, "batch seq"]] = None,
+        **kwargs: Any,
     ) -> MoeCausalLMOutputWithPast:
         """
         Args:
@@ -343,20 +343,20 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     # https://github.com/jingyaogong/minimind/discussions/611
     @torch.inference_mode()
     def generate(
-            self,
-            inputs: Optional[Int[Tensor, "batch prompt"]] = None,
-            attention_mask: Optional[Int[Tensor, "batch prompt"]] = None,
-            max_new_tokens: int = 8192,
-            temperature: float = 0.85,
-            top_p: float = 0.85,
-            top_k: int = 50,
-            eos_token_id: Optional[int] = 2,
-            streamer: Optional[BaseStreamer] = None,
-            use_cache: bool = True,
-            num_return_sequences: int = 1,
-            do_sample: bool = True,
-            repetition_penalty: float = 1.0,
-            **kwargs: Any,
+        self,
+        inputs: Optional[Int[Tensor, "batch prompt"]] = None,
+        attention_mask: Optional[Int[Tensor, "batch prompt"]] = None,
+        max_new_tokens: int = 8192,
+        temperature: float = 0.85,
+        top_p: float = 0.85,
+        top_k: int = 50,
+        eos_token_id: Optional[int] = 2,
+        streamer: Optional[BaseStreamer] = None,
+        use_cache: bool = True,
+        num_return_sequences: int = 1,
+        do_sample: bool = True,
+        repetition_penalty: float = 1.0,
+        **kwargs: Any,
     ) -> Union[Int[Tensor, "rows total"], dict[str, Any]]:
         """自回归生成（覆盖 GenerationMixin.generate，只实现下列参数）。
 
@@ -449,7 +449,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                 # mask[j]: 概率降序前 j+1 项累计 > top_p。右移一位后，使累计首次超过阈值的
                 # 那个 token 仍被保留；再按 sorted_indices 写回词表原顺序
                 mask = (
-                        torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                    torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
                 )
                 logits[
                     mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))
