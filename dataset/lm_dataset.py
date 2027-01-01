@@ -94,7 +94,7 @@ class PretrainDataset(Dataset):
 
     def __getitem__(
         self, index: int
-    ) -> tuple[Int[Tensor, " max_length"], Int[Tensor, " max_length"]]:
+    ) -> tuple[Int[Tensor, "max_length"], Int[Tensor, "max_length"]]:
         """
         Returns:
             (input_ids, labels)，各 [max_length]，int64。labels 是 input_ids 的副本，
@@ -212,7 +212,7 @@ class SFTDataset(Dataset):
 
     def __getitem__(
         self, index: int
-    ) -> tuple[Int[Tensor, " max_length"], Int[Tensor, " max_length"]]:
+    ) -> tuple[Int[Tensor, "max_length"], Int[Tensor, "max_length"]]:
         """
         随机加 system、随机删空思考块后分词，截断并右侧 pad。
 
@@ -264,7 +264,7 @@ class DPODataset(Dataset):
         """样本数。"""
         return len(self.samples)
 
-    def __getitem__(self, index: int) -> dict[str, Int[Tensor, " seq"]]:
+    def __getitem__(self, index: int) -> dict[str, Int[Tensor, "seq"]]:
         """
         Returns:
             键 x_chosen / y_chosen / mask_chosen / x_rejected / y_rejected / mask_rejected，

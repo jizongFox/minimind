@@ -56,7 +56,7 @@ warnings.filterwarnings("ignore")
 
 def calculate_rewards(
     prompts: list[str], responses: list[str], reward_model: LMForRewardModel
-) -> Float[Tensor, " rows"]:
+) -> Float[Tensor, "rows"]:
     """逐条打分，responses[i·G + j] 属于 prompts[i]（使用模块级 args）。
 
     单条得分 = 长度分 ±0.5（[20, 800] 字符）

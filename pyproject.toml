@@ -1,3 +1,11 @@
 [tool.black]
 line-length = 88
 target-version = ["py310"]
+
+[tool.ruff]
+# jaxtyping 的单个维度名会被误报为未定义的名字（F821），新增时在这里登记
+builtins = ["batch", "keep", "max_length", "rows", "seq"]
+
+[tool.ruff.lint]
+# jaxtyping 的形状字符串会被误报为前向引用语法错误
+ignore = ["F722"]

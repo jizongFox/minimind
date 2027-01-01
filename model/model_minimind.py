@@ -38,9 +38,6 @@ from .utils_model import (
 if TYPE_CHECKING:
     from transformers.generation.streamers import BaseStreamer
 
-# logits_to_keep 传张量时的类型。写成别名：单个维度名直接放在注解里，ruff 会报 F821
-KeepIndex = Int[Tensor, "keep"]
-
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Config
@@ -288,7 +285,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         attention_mask: Optional[Int[Tensor, "batch total"]] = None,
         past_key_values: Optional[KVCache] = None,
         use_cache: bool = False,
-        logits_to_keep: Union[int, KeepIndex] = 0,
+        logits_to_keep: Union[int, Int[Tensor, "keep"]] = 0,
         labels: Optional[Int[Tensor, "batch seq"]] = None,
         **kwargs: Any,
     ) -> MoeCausalLMOutputWithPast:

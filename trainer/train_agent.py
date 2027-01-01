@@ -566,7 +566,7 @@ def calculate_rewards(
     device: str = "cuda",
     turn_outputs_batch: Optional[list[list[str]]] = None,
     unfinished_batch: Optional[list[bool]] = None,
-) -> Float[Tensor, " rows"]:
+) -> Float[Tensor, "rows"]:
     """轨迹级奖励，每条截断到 [-3, 3]；completions[i] 属于样本 i // num_gen。
 
     公共项: -0.5 × Σ_轮 |<tool_call> 个数 - </tool_call> 个数|（只看各轮 </think> 之后的部分）

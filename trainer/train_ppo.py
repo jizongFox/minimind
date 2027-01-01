@@ -91,7 +91,7 @@ class CriticModel(MiniMindForCausalLM):
 
 def calculate_rewards(
     prompts: list[str], responses: list[str], reward_model: LMForRewardModel
-) -> Float[Tensor, " batch"]:
+) -> Float[Tensor, "batch"]:
     """给每个 prompt 的一条回复打分（使用模块级 args.device）。
 
         +0.5 / -0.5     去首尾空白后长度在 / 不在 [20, 800] 字符

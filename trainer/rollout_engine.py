@@ -93,7 +93,7 @@ class RolloutResult:
     completion_ids: Int[Tensor, "rows gen"]
     per_token_logps: Float[Tensor, "rows gen"]
     completions: List[str]
-    prompt_lens: Int[Tensor, " rows"]
+    prompt_lens: Int[Tensor, "rows"]
     completion_mask: Int[Tensor, "rows gen"]
 
 
